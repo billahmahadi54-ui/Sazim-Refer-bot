@@ -13,7 +13,7 @@ from telebot import types
 from telebot.apihelper import ApiTelegramException
 
 # ==========================================
-# CONFIGURATION (NX DARK™ REFER & EARN BOT)
+# CONFIGURATION (NX DARK™ TAKA REFER & EARN)
 # ==========================================
 BOT_TOKEN = os.environ.get(
     "BOT_TOKEN", "9043280595:AAH47WdlWCCoY-Hzr1flAgd2EajIxE6oyyA"
@@ -29,29 +29,28 @@ ADMIN_USERNAMES = {
 SUPPORT_USERNAME = "@ONR_DARK_AI"
 
 SECRET_ADMIN_COMMAND = "/admn22110"
-CODE_VERSION = os.environ.get("BOT_CODE_VERSION", "v2026.12.29-turbo-ref2").strip()
+CODE_VERSION = os.environ.get("BOT_CODE_VERSION", "v2026.12.29-taka-lock").strip()
 
-# Referral & Reward Settings (Free Refer & Earn Theme)
-REFERRAL_REWARD_COINS = 50
-DAILY_BONUS_COINS = 20
-WELCOME_BONUS_COINS = 25
-MIN_WITHDRAW_COINS = 200
-COINS_PER_UNIT = 100
-BDT_PER_UNIT = 10.0
+# Pure Taka (৳) Reward Settings (No Coins)
+REFER_REWARD_TAKA = 2.0
+WELCOME_BONUS_TAKA = 2.0
+DAILY_BONUS_TAKA = 1.0
+MIN_WITHDRAW_TAKA = 20.0
 
-# Same-Device / Same-Phone Multi-Refer Limit (1 device = up to 2 valid refers)
-MAX_REFERS_PER_DEVICE = 2
-DEVICE_LOCK_ENABLED = True
+# Anti-Self-Refer / Same-Device Auto-Ban
+SAME_DEVICE_SELF_REFER_BAN = True
+MAX_ACCOUNTS_PER_DEVICE_FOR_REFER = 1
 
-# Updated Official Telegram Channel Link
+# Private/Public Channel Verification (Bot must be Admin in channel)
 FORCE_CHANNEL_URL = "https://t.me/+sfkY0vJed_dhNWZl"
 FORCE_CHANNEL_ID = os.environ.get("FORCE_CHANNEL_ID", "").strip()
-ENABLE_PRIVATE_CHANNEL_LOCK = True
+ENABLE_CHANNEL_LOCK = True
+PRIVATE_CHANNEL_MODE = True
 
 DHAKA_TZ = timezone(timedelta(hours=6))
 
 DEFAULT_STATE_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "refer_earn_state.json"
+    os.path.dirname(os.path.abspath(__file__)), "refer_earn_taka_state.json"
 )
 STATE_FILE = os.environ.get("STATE_FILE", DEFAULT_STATE_PATH)
 
@@ -60,7 +59,6 @@ logging.basicConfig(
     level=logging.INFO,
 )
 
-# Shared HTTP session for fast Telegram & Keepalive calls
 HTTP_SESSION = requests.Session()
 HTTP_SESSION.headers.update({"Connection": "keep-alive"})
 
@@ -70,6 +68,10 @@ BOT_USERNAME_CACHE = None
 
 def esc(val):
     return html.escape(str(val if val is not None else ""))
+
+
+def fmt_taka(amount):
+    return f"৳{float(amount):.2f}"
 
 
 def get_dhaka_date_str():
@@ -130,10 +132,6 @@ def build_refer_link(user_id):
 
 
 def build_device_fingerprint(user):
-    """
-    Lightweight Telegram profile/client fingerprint for same-device / same-phone
-    multi-refer tracking (supports up to MAX_REFERS_PER_DEVICE per device).
-    """
     if not user:
         return "dev_unknown"
     lang = (getattr(user, "language_code", None) or "").strip().lower()
@@ -280,7 +278,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write(b"NX DARK Refer & Earn Bot 24/7 Online.")
+        self.wfile.write(b"NX DARK Taka Refer & Earn Bot 24/7 Online.")
 
     def do_HEAD(self):
         self.send_response(200)
@@ -309,10 +307,7 @@ def start_self_keepalive():
         try:
             HTTP_SESSION.get(target_url, timeout=8)
         except Exception:
-            try:
-                HTTP_SESSION.get(f"http://127.0.0.1:{port}/", timeout=5)
-            except Exception:
-                pass
+            pass
         time.sleep(120)
 
 
@@ -323,6 +318,7 @@ state_lock = threading.Lock()
 
 all_known_users = set()
 verified_users = set()
+join_requested_users = set()
 banned_users = {}
 
 for aid in ADMIN_IDS:
@@ -331,20 +327,20 @@ for aid in ADMIN_IDS:
 
 user_display_names = {}
 user_usernames = {}
-user_coins = {}
+user_balance_taka = {}
 user_refer_count = {}
-user_earned_total = {}
+user_earned_taka = {}
 user_daily_claim_date = {}
 user_device_map = {}
 
-# device_id -> list of referred user_ids credited on that device (max 2)
-device_refer_history = {}
+# device_id -> list of user_ids seen on that device
+device_accounts = {}
 
 pending_referrer_of = {}
 rewarded_referrals = set()
 
 gift_codes = {
-    "FREE50": {"bonus_coins": 50, "max_claims": 200, "claimed_by": set()},
+    "FREE2": {"bonus_taka": 2.0, "max_claims": 200, "claimed_by": set()},
 }
 waiting_gift_users = set()
 withdraw_sessions = {}
@@ -360,34 +356,35 @@ def save_state(make_backup=False):
                 "code_version": CODE_VERSION,
                 "settings": {
                     "support_username": SUPPORT_USERNAME,
-                    "referral_reward_coins": REFERRAL_REWARD_COINS,
-                    "daily_bonus_coins": DAILY_BONUS_COINS,
-                    "welcome_bonus_coins": WELCOME_BONUS_COINS,
-                    "min_withdraw_coins": MIN_WITHDRAW_COINS,
-                    "coins_per_unit": COINS_PER_UNIT,
-                    "bdt_per_unit": BDT_PER_UNIT,
-                    "max_refers_per_device": MAX_REFERS_PER_DEVICE,
-                    "device_lock_enabled": DEVICE_LOCK_ENABLED,
+                    "refer_reward_taka": REFER_REWARD_TAKA,
+                    "welcome_bonus_taka": WELCOME_BONUS_TAKA,
+                    "daily_bonus_taka": DAILY_BONUS_TAKA,
+                    "min_withdraw_taka": MIN_WITHDRAW_TAKA,
+                    "same_device_self_refer_ban": SAME_DEVICE_SELF_REFER_BAN,
+                    "max_accounts_per_device_for_refer": MAX_ACCOUNTS_PER_DEVICE_FOR_REFER,
                     "force_channel_url": FORCE_CHANNEL_URL,
                     "force_channel_id": FORCE_CHANNEL_ID,
-                    "enable_private_channel_lock": ENABLE_PRIVATE_CHANNEL_LOCK,
+                    "enable_channel_lock": ENABLE_CHANNEL_LOCK,
+                    "private_channel_mode": PRIVATE_CHANNEL_MODE,
                 },
                 "all_known_users": list(all_known_users),
                 "verified_users": list(verified_users),
+                "join_requested_users": list(join_requested_users),
                 "banned_users": {str(k): v for k, v in banned_users.items()},
                 "user_display_names": {str(k): v for k, v in user_display_names.items()},
                 "user_usernames": {str(k): v for k, v in user_usernames.items()},
-                "user_coins": {str(k): v for k, v in user_coins.items()},
-                "user_refer_count": {str(k): v for k, v in user_refer_count.items()},
-                "user_earned_total": {str(k): v for k, v in user_earned_total.items()},
+                "user_balance_taka": {str(k): float(v) for k, v in user_balance_taka.items()},
+                "user_refer_count": {str(k): int(v) for k, v in user_refer_count.items()},
+                "user_earned_taka": {str(k): float(v) for k, v in user_earned_taka.items()},
                 "user_daily_claim_date": {str(k): v for k, v in user_daily_claim_date.items()},
                 "user_device_map": {str(k): v for k, v in user_device_map.items()},
-                "device_refer_history": {str(k): list(v) for k, v in device_refer_history.items()},
+                "device_accounts": {str(k): list(v) for k, v in device_accounts.items()},
+                "pending_referrer_of": {str(k): int(v) for k, v in pending_referrer_of.items()},
                 "rewarded_referrals": list(rewarded_referrals),
                 "gift_codes": {
                     code: {
-                        "bonus_coins": info.get("bonus_coins", 0),
-                        "max_claims": info.get("max_claims", 1),
+                        "bonus_taka": float(info.get("bonus_taka", 0.0)),
+                        "max_claims": int(info.get("max_claims", 1)),
                         "claimed_by": list(info.get("claimed_by", set())),
                     }
                     for code, info in gift_codes.items()
@@ -410,10 +407,10 @@ def save_state(make_backup=False):
 
 
 def load_state():
-    global SUPPORT_USERNAME, REFERRAL_REWARD_COINS, DAILY_BONUS_COINS
-    global WELCOME_BONUS_COINS, MIN_WITHDRAW_COINS, COINS_PER_UNIT, BDT_PER_UNIT
-    global MAX_REFERS_PER_DEVICE, DEVICE_LOCK_ENABLED
-    global FORCE_CHANNEL_URL, FORCE_CHANNEL_ID, ENABLE_PRIVATE_CHANNEL_LOCK
+    global SUPPORT_USERNAME, REFER_REWARD_TAKA, WELCOME_BONUS_TAKA
+    global DAILY_BONUS_TAKA, MIN_WITHDRAW_TAKA
+    global SAME_DEVICE_SELF_REFER_BAN, MAX_ACCOUNTS_PER_DEVICE_FOR_REFER
+    global FORCE_CHANNEL_URL, FORCE_CHANNEL_ID, ENABLE_CHANNEL_LOCK, PRIVATE_CHANNEL_MODE
     global withdraw_counter
 
     data = None
@@ -436,56 +433,58 @@ def load_state():
             if sett.get("support_username"):
                 su = str(sett["support_username"]).strip()
                 SUPPORT_USERNAME = su if su.startswith("@") else f"@{su}"
-            if sett.get("referral_reward_coins") is not None:
-                REFERRAL_REWARD_COINS = int(sett["referral_reward_coins"])
-            if sett.get("daily_bonus_coins") is not None:
-                DAILY_BONUS_COINS = int(sett["daily_bonus_coins"])
-            if sett.get("welcome_bonus_coins") is not None:
-                WELCOME_BONUS_COINS = int(sett["welcome_bonus_coins"])
-            if sett.get("min_withdraw_coins") is not None:
-                MIN_WITHDRAW_COINS = int(sett["min_withdraw_coins"])
-            if sett.get("coins_per_unit"):
-                COINS_PER_UNIT = int(sett["coins_per_unit"])
-            if sett.get("bdt_per_unit") is not None:
-                BDT_PER_UNIT = float(sett["bdt_per_unit"])
-            if sett.get("max_refers_per_device") is not None:
-                MAX_REFERS_PER_DEVICE = int(sett["max_refers_per_device"])
-            if "device_lock_enabled" in sett:
-                DEVICE_LOCK_ENABLED = bool(sett["device_lock_enabled"])
+            if sett.get("refer_reward_taka") is not None:
+                REFER_REWARD_TAKA = float(sett["refer_reward_taka"])
+            if sett.get("welcome_bonus_taka") is not None:
+                WELCOME_BONUS_TAKA = float(sett["welcome_bonus_taka"])
+            if sett.get("daily_bonus_taka") is not None:
+                DAILY_BONUS_TAKA = float(sett["daily_bonus_taka"])
+            if sett.get("min_withdraw_taka") is not None:
+                MIN_WITHDRAW_TAKA = float(sett["min_withdraw_taka"])
+            if "same_device_self_refer_ban" in sett:
+                SAME_DEVICE_SELF_REFER_BAN = bool(sett["same_device_self_refer_ban"])
+            if sett.get("max_accounts_per_device_for_refer") is not None:
+                MAX_ACCOUNTS_PER_DEVICE_FOR_REFER = int(sett["max_accounts_per_device_for_refer"])
             if sett.get("force_channel_url"):
                 FORCE_CHANNEL_URL = str(sett["force_channel_url"]).strip()
             if "force_channel_id" in sett:
                 FORCE_CHANNEL_ID = str(sett["force_channel_id"] or "").strip()
-            if "enable_private_channel_lock" in sett:
-                ENABLE_PRIVATE_CHANNEL_LOCK = bool(sett["enable_private_channel_lock"])
+            if "enable_channel_lock" in sett:
+                ENABLE_CHANNEL_LOCK = bool(sett["enable_channel_lock"])
+            if "private_channel_mode" in sett:
+                PRIVATE_CHANNEL_MODE = bool(sett["private_channel_mode"])
 
             for u in data.get("all_known_users", []):
                 all_known_users.add(int(u))
             for u in data.get("verified_users", []):
                 verified_users.add(int(u))
+            for u in data.get("join_requested_users", []):
+                join_requested_users.add(int(u))
             for k, v in data.get("banned_users", {}).items():
                 banned_users[int(k)] = v
             for k, v in data.get("user_display_names", {}).items():
                 user_display_names[int(k)] = v
             for k, v in data.get("user_usernames", {}).items():
                 user_usernames[int(k)] = v
-            for k, v in data.get("user_coins", {}).items():
-                user_coins[int(k)] = int(v)
+            for k, v in data.get("user_balance_taka", {}).items():
+                user_balance_taka[int(k)] = float(v)
             for k, v in data.get("user_refer_count", {}).items():
                 user_refer_count[int(k)] = int(v)
-            for k, v in data.get("user_earned_total", {}).items():
-                user_earned_total[int(k)] = int(v)
+            for k, v in data.get("user_earned_taka", {}).items():
+                user_earned_taka[int(k)] = float(v)
             for k, v in data.get("user_daily_claim_date", {}).items():
                 user_daily_claim_date[int(k)] = str(v)
             for k, v in data.get("user_device_map", {}).items():
                 user_device_map[int(k)] = str(v)
-            for k, v in data.get("device_refer_history", {}).items():
-                device_refer_history[str(k)] = [int(x) for x in v]
+            for k, v in data.get("device_accounts", {}).items():
+                device_accounts[str(k)] = [int(x) for x in v]
+            for k, v in data.get("pending_referrer_of", {}).items():
+                pending_referrer_of[int(k)] = int(v)
             for u in data.get("rewarded_referrals", []):
                 rewarded_referrals.add(int(u))
             for code, info in data.get("gift_codes", {}).items():
                 gift_codes[code] = {
-                    "bonus_coins": int(info.get("bonus_coins", 0)),
+                    "bonus_taka": float(info.get("bonus_taka", 0.0)),
                     "max_claims": int(info.get("max_claims", 1)),
                     "claimed_by": set(int(x) for x in info.get("claimed_by", [])),
                 }
@@ -500,26 +499,15 @@ save_state(make_backup=True)
 
 
 # ==========================================
-# WALLET, REFERRAL, DEVICE-2-REF & LOCK
+# USER, DEVICE BAN & CHANNEL VERIFICATION
 # ==========================================
-def calculate_bdt(coins):
-    with state_lock:
-        c_u = max(1, int(COINS_PER_UNIT))
-        b_u = float(BDT_PER_UNIT)
-    return (float(coins) / float(c_u)) * b_u
-
-
-def format_balance(coins):
-    return f"{int(coins)} Coins (~৳{calculate_bdt(coins):.2f})"
-
-
 def ensure_user(uid):
     uid = int(uid)
     with state_lock:
         all_known_users.add(uid)
-        user_coins.setdefault(uid, 0)
+        user_balance_taka.setdefault(uid, 0.0)
         user_refer_count.setdefault(uid, 0)
-        user_earned_total.setdefault(uid, 0)
+        user_earned_taka.setdefault(uid, 0.0)
         user_display_names.setdefault(uid, f"User {uid}")
 
 
@@ -531,18 +519,22 @@ def register_user(user):
     uname = (getattr(user, "username", None) or "").strip().lstrip("@")
     dev_id = build_device_fingerprint(user)
     is_new = False
+
     with state_lock:
         if uid not in all_known_users:
             is_new = True
             all_known_users.add(uid)
-            user_coins[uid] = WELCOME_BONUS_COINS
-            user_earned_total[uid] = WELCOME_BONUS_COINS
+            user_balance_taka[uid] = float(WELCOME_BONUS_TAKA)
+            user_earned_taka[uid] = float(WELCOME_BONUS_TAKA)
         else:
-            user_coins.setdefault(uid, 0)
-            user_earned_total.setdefault(uid, 0)
+            user_balance_taka.setdefault(uid, 0.0)
+            user_earned_taka.setdefault(uid, 0.0)
         user_refer_count.setdefault(uid, 0)
         user_display_names[uid] = disp
         user_device_map[uid] = dev_id
+        acc_list = device_accounts.setdefault(dev_id, [])
+        if uid not in acc_list:
+            acc_list.append(uid)
         if uname:
             user_usernames[uid] = uname
         if is_admin_user(user):
@@ -563,6 +555,22 @@ def get_ban_info(user):
     with state_lock:
         info = banned_users.get(int(user.id))
         return dict(info) if info else None
+
+
+def ban_user_internal(target_uid, reason):
+    target_uid = int(target_uid)
+    with state_lock:
+        banned_users[target_uid] = {
+            "reason": reason,
+            "banned_at": datetime.now(DHAKA_TZ).strftime("%Y-%m-%d %H:%M"),
+        }
+    save_state()
+    send_styled_message(
+        target_uid,
+        "<b>🚫⚠️ ACCOUNT BANNED</b>\n\n"
+        f"• <b>Reason:</b> <code>{esc(reason)}</code>\n\n"
+        f"• <b>Support:</b> {esc(SUPPORT_USERNAME)}",
+    )
 
 
 def guard_not_banned(msg_or_call, is_callback=False):
@@ -588,22 +596,31 @@ def guard_not_banned(msg_or_call, is_callback=False):
     return False
 
 
-def verify_channel_member(user_obj_or_id, fallback=False):
+def check_channel_membership_status(user_obj_or_id):
+    """
+    Returns:
+      - "verified": user is an active member (or admin / lock disabled)
+      - "pending_review": private channel join request received; awaiting approval/review
+      - "not_joined": user has not joined the channel
+    """
     if hasattr(user_obj_or_id, "id") or hasattr(user_obj_or_id, "username"):
         if is_admin_user(user_obj_or_id):
-            return True
+            return "verified"
         uid = int(user_obj_or_id.id)
     else:
         uid = int(user_obj_or_id)
         if uid in ADMIN_IDS or uid == int(ADMIN_ID):
-            return True
+            return "verified"
 
     with state_lock:
-        lock_on = bool(ENABLE_PRIVATE_CHANNEL_LOCK)
-        already = uid in verified_users
+        lock_on = bool(ENABLE_CHANNEL_LOCK)
+        priv_mode = bool(PRIVATE_CHANNEL_MODE)
         ch_id = FORCE_CHANNEL_ID.strip()
-    if not lock_on or already:
-        return True
+        already_verified = uid in verified_users
+        requested = uid in join_requested_users
+
+    if not lock_on:
+        return "verified"
 
     if ch_id:
         try:
@@ -614,30 +631,32 @@ def verify_channel_member(user_obj_or_id, fallback=False):
             ):
                 with state_lock:
                     verified_users.add(uid)
+                    join_requested_users.discard(uid)
                 save_state()
-                return True
-            return False
+                return "verified"
+            if status == "left" or status == "kicked":
+                if priv_mode and requested:
+                    return "pending_review"
+                return "not_joined"
         except Exception:
-            if fallback:
-                with state_lock:
-                    verified_users.add(uid)
-                save_state()
-                return True
-            return False
+            if priv_mode and requested:
+                return "pending_review"
+            if already_verified:
+                return "verified"
+            return "not_joined"
 
-    if fallback:
-        with state_lock:
-            verified_users.add(uid)
-        save_state()
-        return True
-    return False
+    if priv_mode and requested:
+        return "pending_review"
+    if already_verified:
+        return "verified"
+    return "not_joined"
 
 
 def get_lock_markup():
     return {
         "inline_keyboard": [
-            [{"text": "📢✨ Join Official Channel", "url": FORCE_CHANNEL_URL, "style": "primary"}],
-            [{"text": "✅🔥 Verify Membership", "callback_data": "verify_join", "style": "success"}],
+            [{"text": "📢✨ Join / Request Channel", "url": FORCE_CHANNEL_URL, "style": "primary"}],
+            [{"text": "✅🔥 Check Membership", "callback_data": "verify_join", "style": "success"}],
         ]
     }
 
@@ -647,23 +666,40 @@ def check_access(msg_or_call, is_callback=False):
         return False
     user = getattr(msg_or_call, "from_user", None)
     register_user(user)
+
     if is_callback:
         chat = msg_or_call.message.chat if msg_or_call.message else None
         if chat and chat.type != "private":
             return True
-        if verify_channel_member(user, fallback=False):
+        st = check_channel_membership_status(user)
+        if st == "verified":
             return True
+        if st == "pending_review":
+            try:
+                bot.answer_callback_query(msg_or_call.id, "⏳ প্রাইভেট চ্যানেল রিকোয়েস্ট রিভিউ হচ্ছে!", show_alert=True)
+            except Exception:
+                pass
+            if msg_or_call.message:
+                edit_styled_message(
+                    chat.id,
+                    msg_or_call.message.message_id,
+                    "<b>⏳🔒 PRIVATE CHANNEL REQUEST IN REVIEW</b>\n\n"
+                    f"👋 <b>{esc(format_user_display_name(user))}</b>,\n\n"
+                    "আপনার জয়েন রিকোয়েস্ট পাওয়া গেছে। অ্যাডমিন/বট রিভিউ ও অ্যাপ্রুভ করার পর <b>Check Membership</b> চাপুন।",
+                    reply_markup=get_lock_markup(),
+                )
+            return False
         try:
-            bot.answer_callback_query(msg_or_call.id, "🔒 আগে চ্যানেলে জয়েন করে Verify করুন!", show_alert=True)
+            bot.answer_callback_query(msg_or_call.id, "❌ আগে চ্যানেলে জয়েন করুন!", show_alert=True)
         except Exception:
             pass
         if msg_or_call.message:
             edit_styled_message(
                 chat.id,
                 msg_or_call.message.message_id,
-                "<b>🔒📢 CHANNEL VERIFICATION</b>\n\n"
+                "<b>🔒📢 CHANNEL VERIFICATION REQUIRED</b>\n\n"
                 f"👋 <b>{esc(format_user_display_name(user))}</b>,\n\n"
-                "আমাদের অফিসিয়াল চ্যানেলে জয়েন করে নিচে <b>Verify Membership</b> চাপুন।\n\n"
+                "আপনি এখনো চ্যানেলে জয়েন করেননি। আগে চ্যানেলে জয়েন করুন (প্রাইভেট হলে রিকোয়েস্ট পাঠান), তারপর <b>Check Membership</b> চাপুন।\n\n"
                 f"🔗 <code>{esc(FORCE_CHANNEL_URL)}</code>",
                 reply_markup=get_lock_markup(),
             )
@@ -671,13 +707,24 @@ def check_access(msg_or_call, is_callback=False):
     else:
         if msg_or_call.chat and msg_or_call.chat.type != "private":
             return True
-        if verify_channel_member(user, fallback=False):
+        st = check_channel_membership_status(user)
+        if st == "verified":
             return True
+        if st == "pending_review":
+            send_styled_message(
+                msg_or_call.chat.id,
+                "<b>⏳🔒 PRIVATE CHANNEL REQUEST IN REVIEW</b>\n\n"
+                f"👋 <b>{esc(format_user_display_name(user))}</b>,\n\n"
+                "আপনার প্রাইভেট চ্যানেল জয়েন রিকোয়েস্ট রিভিউতে আছে। প্রসেস শেষ হলে আবার <b>Check Membership</b> চাপুন।",
+                reply_markup=get_lock_markup(),
+                reply_to_message_id=msg_or_call.message_id,
+            )
+            return False
         send_styled_message(
             msg_or_call.chat.id,
-            "<b>🔒📢 CHANNEL VERIFICATION</b>\n\n"
+            "<b>🔒📢 CHANNEL VERIFICATION REQUIRED</b>\n\n"
             f"👋 <b>{esc(format_user_display_name(user))}</b>,\n\n"
-            "আমাদের অফিসিয়াল চ্যানেলে জয়েন করে নিচে <b>Verify Membership</b> চাপুন।\n\n"
+            "আপনি এখনো চ্যানেলে জয়েন করেননি। অনুগ্রহ করে চ্যানেলে জয়েন করুন, তারপর <b>Check Membership</b> চাপুন।\n\n"
             f"🔗 <code>{esc(FORCE_CHANNEL_URL)}</code>",
             reply_markup=get_lock_markup(),
             reply_to_message_id=msg_or_call.message_id,
@@ -687,22 +734,25 @@ def check_access(msg_or_call, is_callback=False):
 
 def credit_referral_if_eligible(referred_uid, user_obj=None):
     """
-    Credits referral bonus with Same-Device 2-Refer Limit:
-    1 device / phone can contribute up to MAX_REFERS_PER_DEVICE (2) valid refers.
+    Credits ৳2 Taka per valid refer.
+    If the same device/phone tries to create a 2nd account for self-refer, bans the duplicate account.
     """
     ref_uid = int(referred_uid)
-    referrer_id = None
-    status = "none"
-    reward = REFERRAL_REWARD_COINS
-    new_bal = 0
-
     dev_id = build_device_fingerprint(user_obj) if user_obj else None
+    should_ban_uid = None
+    referrer_id = None
+    reward = REFER_REWARD_TAKA
+    new_bal = 0.0
+    status = "none"
 
     with state_lock:
-        reward = int(REFERRAL_REWARD_COINS)
+        reward = float(REFER_REWARD_TAKA)
         if not dev_id:
             dev_id = user_device_map.get(ref_uid, f"uid_{ref_uid}")
         user_device_map[ref_uid] = dev_id
+        acc_list = device_accounts.setdefault(dev_id, [])
+        if ref_uid not in acc_list:
+            acc_list.append(ref_uid)
 
         if ref_uid in rewarded_referrals:
             return "already"
@@ -712,21 +762,34 @@ def credit_referral_if_eligible(referred_uid, user_obj=None):
             return "none"
 
         rid = int(referrer_id)
-        dev_list = device_refer_history.setdefault(dev_id, [])
+        ref_dev = user_device_map.get(rid)
 
-        if DEVICE_LOCK_ENABLED:
-            if ref_uid not in dev_list and len(dev_list) >= int(MAX_REFERS_PER_DEVICE):
-                return "device_limit"
+        # Same-device self-refer detection (2nd account on same device)
+        if SAME_DEVICE_SELF_REFER_BAN and ref_dev and ref_dev == dev_id:
+            should_ban_uid = ref_uid
+            status = "self_refer_banned"
+        elif SAME_DEVICE_SELF_REFER_BAN and len(acc_list) > int(MAX_ACCOUNTS_PER_DEVICE_FOR_REFER):
+            should_ban_uid = ref_uid
+            status = "device_multi_banned"
+        else:
+            rewarded_referrals.add(ref_uid)
+            user_balance_taka[rid] = round(user_balance_taka.get(rid, 0.0) + reward, 2)
+            user_earned_taka[rid] = round(user_earned_taka.get(rid, 0.0) + reward, 2)
+            user_refer_count[rid] = user_refer_count.get(rid, 0) + 1
+            new_bal = user_balance_taka[rid]
+            status = "credited"
 
-        rewarded_referrals.add(ref_uid)
-        if ref_uid not in dev_list:
-            dev_list.append(ref_uid)
-
-        user_coins[rid] = user_coins.get(rid, 0) + reward
-        user_earned_total[rid] = user_earned_total.get(rid, 0) + reward
-        user_refer_count[rid] = user_refer_count.get(rid, 0) + 1
-        new_bal = user_coins[rid]
-        status = "credited"
+    if should_ban_uid is not None:
+        ban_user_internal(should_ban_uid, "Same-device self-refer / duplicate account detected")
+        for aid in ADMIN_IDS:
+            send_styled_message(
+                aid,
+                "<b>🚨🚫 AUTO-BAN: SAME DEVICE SELF-REFER</b>\n\n"
+                f"• <b>Banned User:</b> <code>{should_ban_uid}</code>\n\n"
+                f"• <b>Referrer:</b> <code>{referrer_id}</code>\n\n"
+                f"• <b>Device:</b> <code>{esc(dev_id)}</code>",
+            )
+        return status
 
     if status == "credited" and referrer_id:
         save_state()
@@ -734,8 +797,8 @@ def credit_referral_if_eligible(referred_uid, user_obj=None):
             int(referrer_id),
             "🎊🔥 <b>NEW REFERRAL BONUS!</b>\n\n"
             f"• <b>Friend:</b> <code>{esc(get_user_name(ref_uid))}</code>\n\n"
-            f"• <b>Bonus:</b> <code>+{reward} Coins</code>\n\n"
-            f"• <b>Wallet:</b> <code>{esc(format_balance(new_bal))}</code>",
+            f"• <b>Bonus:</b> <code>+{esc(fmt_taka(reward))}</code>\n\n"
+            f"• <b>Wallet:</b> <code>{esc(fmt_taka(new_bal))}</code>",
             reply_markup=get_main_reply_keyboard(),
         )
     return status
@@ -747,17 +810,17 @@ def claim_daily_bonus(uid):
     today = get_dhaka_date_str()
     with state_lock:
         if user_daily_claim_date.get(uid) == today:
-            return False, "⏳✨ <b>আজকের Daily Bonus ইতিমধ্যে নিয়েছেন!</b>\n\nআগামীকাল আবার এসে ক্লেইম করুন।"
-        bonus = int(DAILY_BONUS_COINS)
+            return False, "⏳✨ <b>আজকের Daily Bonus ইতিমধ্যে নিয়েছেন!</b>\n\nআগামীকাল আবার ক্লেইম করুন।"
+        bonus = float(DAILY_BONUS_TAKA)
         user_daily_claim_date[uid] = today
-        user_coins[uid] = user_coins.get(uid, 0) + bonus
-        user_earned_total[uid] = user_earned_total.get(uid, 0) + bonus
-        new_bal = user_coins[uid]
+        user_balance_taka[uid] = round(user_balance_taka.get(uid, 0.0) + bonus, 2)
+        user_earned_taka[uid] = round(user_earned_taka.get(uid, 0.0) + bonus, 2)
+        new_bal = user_balance_taka[uid]
     save_state()
     return True, (
         "🎁🔥 <b>DAILY BONUS CLAIMED</b>\n\n"
-        f"• <b>Bonus:</b> <code>+{bonus} Coins</code>\n\n"
-        f"• <b>Wallet:</b> <code>{esc(format_balance(new_bal))}</code>"
+        f"• <b>Bonus:</b> <code>+{esc(fmt_taka(bonus))}</code>\n\n"
+        f"• <b>Wallet:</b> <code>{esc(fmt_taka(new_bal))}</code>"
     )
 
 
@@ -766,7 +829,7 @@ def redeem_gift_code(uid, raw_code):
     ensure_user(uid)
     code = (raw_code or "").strip().upper()
     if not code or " " in code:
-        return False, "😅✨ সঠিক <b>Gift Code</b> লিখুন (যেমন: <code>FREE50</code>)।"
+        return False, "😅✨ সঠিক <b>Gift Code</b> লিখুন (যেমন: <code>FREE2</code>)।"
     with state_lock:
         info = gift_codes.get(code)
         if not info:
@@ -776,42 +839,40 @@ def redeem_gift_code(uid, raw_code):
             return False, f"🎉✅ <code>{esc(code)}</code> কোডটি আগেই ব্যবহার করেছেন।"
         if len(claimed) >= int(info.get("max_claims", 1)):
             return False, f"⏳⚠️ <code>{esc(code)}</code> কোডটির সীমা শেষ।"
-        bonus = int(info.get("bonus_coins", 0))
+        bonus = float(info.get("bonus_taka", 0.0))
         claimed.add(uid)
-        user_coins[uid] = user_coins.get(uid, 0) + bonus
-        user_earned_total[uid] = user_earned_total.get(uid, 0) + bonus
-        new_bal = user_coins[uid]
+        user_balance_taka[uid] = round(user_balance_taka.get(uid, 0.0) + bonus, 2)
+        user_earned_taka[uid] = round(user_earned_taka.get(uid, 0.0) + bonus, 2)
+        new_bal = user_balance_taka[uid]
     save_state()
     return True, (
         "🎉💎 <b>GIFT CODE REDEEMED</b>\n\n"
         f"• <b>Code:</b> <code>{esc(code)}</code>\n\n"
-        f"• <b>Bonus:</b> <code>+{bonus} Coins</code>\n\n"
-        f"• <b>Wallet:</b> <code>{esc(format_balance(new_bal))}</code>"
+        f"• <b>Bonus:</b> <code>+{esc(fmt_taka(bonus))}</code>\n\n"
+        f"• <b>Wallet:</b> <code>{esc(fmt_taka(new_bal))}</code>"
     )
 
 
 # ==========================================
-# TEXT BUILDERS (SPACED & STYLED)
+# TEXT BUILDERS
 # ==========================================
 def build_welcome_text(uid, extra_note=""):
     ensure_user(uid)
     with state_lock:
-        coins = user_coins.get(uid, 0)
+        bal = user_balance_taka.get(uid, 0.0)
         refs = user_refer_count.get(uid, 0)
-        dev_id = user_device_map.get(uid, "dev_default")
-        dev_used = len(device_refer_history.get(dev_id, []))
-        ref_b = REFERRAL_REWARD_COINS
-        daily_b = DAILY_BONUS_COINS
-        min_w = MIN_WITHDRAW_COINS
+        ref_t = REFER_REWARD_TAKA
+        wel_t = WELCOME_BONUS_TAKA
+        min_w = MIN_WITHDRAW_TAKA
     link = build_refer_link(uid)
     return (
-        "<b>🤝⚡ NX DARK™ REFER &amp; EARN (FREE)</b>\n\n"
+        "<b>🤝⚡ NX DARK™ TAKA REFER &amp; EARN</b>\n\n"
         f"👋✨ <b>{esc(get_user_name(uid))}</b>{extra_note}\n\n"
-        f"• <b>Balance:</b> <code>{esc(format_balance(coins))}</code>\n\n"
+        f"• <b>Balance:</b> <code>{esc(fmt_taka(bal))}</code>\n\n"
         f"• <b>Total Refers:</b> <code>{refs}</code>\n\n"
-        f"• <b>Per Refer:</b> <code>+{ref_b} Coins</code>  |  <b>Daily:</b> <code>+{daily_b} Coins</code>\n\n"
-        f"• <b>Device Refer Quota:</b> <code>{dev_used}/{MAX_REFERS_PER_DEVICE}</code> (1 Phone = 2 Refers)\n\n"
-        f"• <b>Min Withdraw:</b> <code>{min_w} Coins</code>\n\n"
+        f"• <b>Per Refer:</b> <code>{esc(fmt_taka(ref_t))}</code>  |  <b>Welcome:</b> <code>{esc(fmt_taka(wel_t))}</code>\n\n"
+        f"• <b>Min Withdraw:</b> <code>{esc(fmt_taka(min_w))}</code>\n\n"
+        f"• <b>Anti-Self-Refer:</b> <code>Same Device 2nd Account = Auto Ban</code>\n\n"
         f"• <b>Your Link:</b> <code>{esc(link)}</code>\n\n"
         f"• <b>Channel:</b> <code>{esc(FORCE_CHANNEL_URL)}</code>\n\n"
         f"• <b>Support:</b> {esc(SUPPORT_USERNAME)}"
@@ -821,19 +882,16 @@ def build_welcome_text(uid, extra_note=""):
 def build_wallet_text(uid):
     ensure_user(uid)
     with state_lock:
-        coins = user_coins.get(uid, 0)
+        bal = user_balance_taka.get(uid, 0.0)
         refs = user_refer_count.get(uid, 0)
-        earned = user_earned_total.get(uid, 0)
-        dev_id = user_device_map.get(uid, "dev_default")
-        dev_used = len(device_refer_history.get(dev_id, []))
+        earned = user_earned_taka.get(uid, 0.0)
     return (
-        "<b>💼💎 MY WALLET</b>\n\n"
+        "<b>💼💎 MY WALLET (TAKA)</b>\n\n"
         f"👤 <code>{esc(get_user_name(uid))}</code> (<code>{uid}</code>)\n\n"
-        f"• <b>Available:</b> <code>{esc(format_balance(coins))}</code>\n\n"
-        f"• <b>Total Earned:</b> <code>{earned} Coins</code>\n\n"
+        f"• <b>Available Balance:</b> <code>{esc(fmt_taka(bal))}</code>\n\n"
+        f"• <b>Total Earned:</b> <code>{esc(fmt_taka(earned))}</code>\n\n"
         f"• <b>Total Refers:</b> <code>{refs}</code>\n\n"
-        f"• <b>Device Refer Slot:</b> <code>{dev_used}/{MAX_REFERS_PER_DEVICE}</code>\n\n"
-        f"• <b>Rate:</b> <code>{COINS_PER_UNIT}c = {BDT_PER_UNIT:g}৳</code>"
+        f"• <b>Min Withdraw:</b> <code>{esc(fmt_taka(MIN_WITHDRAW_TAKA))}</code>"
     )
 
 
@@ -857,12 +915,12 @@ def build_leaderboard_text():
 
 def build_how_to_earn_text():
     return (
-        "<b>📖⚡ HOW TO EARN (100% FREE)</b>\n\n"
-        f"1️⃣ 🤝 <b>Refer Friends:</b> আপনার লিংক দিয়ে জয়েন করলে <code>+{REFERRAL_REWARD_COINS} Coins</code>।\n\n"
-        f"2️⃣ 📱 <b>Same Device Rule:</b> ১টি ফোন/ডিভাইস থেকে সর্বোচ্চ <code>{MAX_REFERS_PER_DEVICE}</code>টি রেফার কাউন্ট হবে।\n\n"
-        f"3️⃣ 🎁 <b>Daily Bonus:</b> প্রতিদিন <code>+{DAILY_BONUS_COINS} Coins</code> ক্লেইম করুন।\n\n"
-        "4️⃣ 🎟️ <b>Gift Codes:</b> অ্যাডমিনের দেওয়া গিফট কোড ব্যবহার করুন।\n\n"
-        f"5️⃣ 💸 <b>Withdraw:</b> কমপক্ষে <code>{MIN_WITHDRAW_COINS} Coins</code> হলে উইথড্র রিকোয়েস্ট দিন।"
+        "<b>📖⚡ HOW TO EARN (PURE TAKA)</b>\n\n"
+        f"1️⃣ 🎉 <b>Welcome Bonus:</b> নতুন অ্যাকাউন্টে <code>{esc(fmt_taka(WELCOME_BONUS_TAKA))}</code>।\n\n"
+        f"2️⃣ 🤝 <b>Refer Friends:</b> প্রতি ভ্যালিড রেফারে <code>{esc(fmt_taka(REFER_REWARD_TAKA))}</code>।\n\n"
+        "3️⃣ 🚫 <b>Same-Device Rule:</b> একই ফোনে ২য় অ্যাকাউন্ট দিয়ে সেলফ-রেফার করলে <b>Auto Ban</b>।\n\n"
+        "4️⃣ 🔒 <b>Channel Verify:</b> বট চ্যানেলে Admin হিসেবে মেম্বারশিপ চেক করে (প্রাইভেট হলে রিকোয়েস্ট রিভিউ হয়)।\n\n"
+        f"5️⃣ 💸 <b>Withdraw:</b> কমপক্ষে <code>{esc(fmt_taka(MIN_WITHDRAW_TAKA))}</code> হলে উইথড্র দিন।"
     )
 
 
@@ -872,16 +930,18 @@ def build_admin_panel_text(uid):
         ban_u = len(banned_users)
         tot_refs = sum(user_refer_count.values())
         pend_w = len(pending_withdraws)
+        pend_j = len(join_requested_users)
         gift_cnt = len(gift_codes)
+        ch_id_disp = FORCE_CHANNEL_ID or "Not Set"
     return (
-        "<b>🛡️👑 REFER &amp; EARN ADMIN PANEL</b>\n\n"
+        "<b>🛡️👑 MASTER ADMIN PANEL (CONTROLLABLE)</b>\n\n"
         f"• <b>Version:</b> <code>{esc(CODE_VERSION)}</code>\n\n"
-        f"• <b>Users:</b> <code>{tot_u}</code> (Banned: <code>{ban_u}</code>)\n\n"
-        f"• <b>Total Refers:</b> <code>{tot_refs}</code>\n\n"
-        f"• <b>Device Limit:</b> <code>{MAX_REFERS_PER_DEVICE} refers/device</code>\n\n"
-        f"• <b>Pending Withdraws:</b> <code>{pend_w}</code>\n\n"
-        f"• <b>Gift Codes:</b> <code>{gift_cnt}</code>\n\n"
-        f"• <b>Refer:</b> <code>+{REFERRAL_REWARD_COINS}c</code> | <b>Daily:</b> <code>+{DAILY_BONUS_COINS}c</code> | <b>Min WD:</b> <code>{MIN_WITHDRAW_COINS}c</code>"
+        f"• <b>Users:</b> <code>{tot_u}</code>  |  <b>Banned:</b> <code>{ban_u}</code>  |  <b>Refers:</b> <code>{tot_refs}</code>\n\n"
+        f"• <b>Refer Reward:</b> <code>{esc(fmt_taka(REFER_REWARD_TAKA))}</code>  |  <b>Welcome:</b> <code>{esc(fmt_taka(WELCOME_BONUS_TAKA))}</code>\n\n"
+        f"• <b>Daily:</b> <code>{esc(fmt_taka(DAILY_BONUS_TAKA))}</code>  |  <b>Min WD:</b> <code>{esc(fmt_taka(MIN_WITHDRAW_TAKA))}</code>\n\n"
+        f"• <b>Lock:</b> <code>{'ON' if ENABLE_CHANNEL_LOCK else 'OFF'}</code>  |  <b>Private Mode:</b> <code>{'ON' if PRIVATE_CHANNEL_MODE else 'OFF'}</code>\n\n"
+        f"• <b>Self-Refer Ban:</b> <code>{'ON' if SAME_DEVICE_SELF_REFER_BAN else 'OFF'}</code>  |  <b>Channel ID:</b> <code>{esc(ch_id_disp)}</code>\n\n"
+        f"• <b>Pending Withdraws:</b> <code>{pend_w}</code>  |  <b>Pending Join Req:</b> <code>{pend_j}</code>  |  <b>Gifts:</b> <code>{gift_cnt}</code>"
     )
 
 
@@ -889,23 +949,31 @@ def get_admin_markup():
     return {
         "inline_keyboard": [
             [
-                {"text": "💸🔥 Pending Withdraws", "callback_data": "adm_withdraws", "style": "danger"},
-                {"text": "👥✨ Users List", "callback_data": "adm_users", "style": "primary"},
+                {"text": "💸🔥 Withdraws", "callback_data": "adm_withdraws", "style": "danger"},
+                {"text": "👥✨ Users", "callback_data": "adm_users", "style": "primary"},
             ],
             [
-                {"text": "💼💎 Adjust Coins", "callback_data": "adm_adj_coins", "style": "success"},
+                {"text": "💼💎 Adjust ৳", "callback_data": "adm_adj_taka", "style": "success"},
                 {"text": "📢⚡ Broadcast", "callback_data": "adm_broadcast", "style": "primary"},
             ],
             [
-                {"text": "🎁✨ Create Gift", "callback_data": "adm_gift_create", "style": "success"},
+                {"text": "💰⚙️ Set Rates", "callback_data": "adm_set_rates", "style": "success"},
+                {"text": "📢🔧 Set Channel ID", "callback_data": "adm_set_ch_id", "style": "primary"},
+            ],
+            [
+                {"text": "🔒 Toggle Lock", "callback_data": "adm_toggle_lock", "style": "primary"},
+                {"text": "🛡️ Toggle Self-Ban", "callback_data": "adm_toggle_ban", "style": "danger"},
+            ],
+            [
+                {"text": "🎁✨ New Gift ৳", "callback_data": "adm_gift_create", "style": "success"},
                 {"text": "📋💎 Gift List", "callback_data": "adm_gift_list", "style": "primary"},
             ],
             [
-                {"text": "🚫⚠️ Ban User", "callback_data": "adm_ban", "style": "danger"},
-                {"text": "✅🔥 Unban User", "callback_data": "adm_unban", "style": "success"},
+                {"text": "🚫 Ban User", "callback_data": "adm_ban", "style": "danger"},
+                {"text": "✅ Unban User", "callback_data": "adm_unban", "style": "success"},
             ],
             [
-                {"text": "⚙️🛠️ Set Rewards", "callback_data": "adm_set_rewards", "style": "primary"},
+                {"text": "⏳ Review Joins", "callback_data": "adm_joins", "style": "primary"},
                 {"text": "💾✅ Backup", "callback_data": "adm_backup", "style": "success"},
             ],
         ]
@@ -924,14 +992,71 @@ def get_user_inline_markup(uid):
                 {"text": "🏆👑 Leaderboard", "callback_data": "usr_top", "style": "primary"},
             ],
             [
-                {"text": "📢✨ Join Channel", "url": FORCE_CHANNEL_URL, "style": "primary"},
+                {"text": "📢✨ Channel", "url": FORCE_CHANNEL_URL, "style": "primary"},
             ],
         ]
     }
 
 
 # ==========================================
-# BOT COMMANDS & HANDLERS
+# CHANNEL JOIN REQUEST & ADMIN EVENTS
+# ==========================================
+@bot.chat_join_request_handler()
+def handle_join_request(join_req):
+    try:
+        chat = getattr(join_req, "chat", None)
+        user = getattr(join_req, "from_user", None)
+        if not user or not getattr(user, "id", None):
+            return
+        uid = int(user.id)
+        register_user(user)
+
+        with state_lock:
+            join_requested_users.add(uid)
+        save_state()
+
+        ch_title = getattr(chat, "title", None) or "Private Channel"
+        send_styled_message(
+            uid,
+            "<b>⏳🔒 PRIVATE CHANNEL REQUEST RECEIVED</b>\n\n"
+            f"• <b>Channel:</b> <code>{esc(ch_title)}</code>\n\n"
+            "আপনার রিকোয়েস্ট রিভিউতে আছে। অ্যাপ্রুভ হলে <b>Check Membership</b> চাপুন।",
+            reply_markup=get_lock_markup(),
+        )
+        for aid in ADMIN_IDS:
+            send_styled_message(
+                aid,
+                "<b>📥🔒 PRIVATE CHANNEL JOIN REQUEST</b>\n\n"
+                f"• <b>User:</b> <code>{esc(format_user_display_name(user))}</code> (<code>{uid}</code>)\n\n"
+                f"• <b>Channel:</b> <code>{esc(ch_title)}</code>",
+                reply_markup={
+                    "inline_keyboard": [[
+                        {"text": "✅ Approve Join", "callback_data": f"jr_app_{uid}", "style": "success"},
+                        {"text": "❌ Decline", "callback_data": f"jr_rej_{uid}", "style": "danger"},
+                    ]]
+                },
+            )
+    except Exception as e:
+        logging.debug(f"chat_join_request_handler note: {e}")
+
+
+@bot.my_chat_member_handler()
+def handle_my_chat_member(update):
+    global FORCE_CHANNEL_ID
+    try:
+        chat = getattr(update, "chat", None)
+        new_st = getattr(update.new_chat_member, "status", "")
+        if chat and getattr(chat, "type", "") == "channel" and new_st == "administrator":
+            with state_lock:
+                if not FORCE_CHANNEL_ID:
+                    FORCE_CHANNEL_ID = str(chat.id)
+            save_state()
+    except Exception:
+        pass
+
+
+# ==========================================
+# COMMANDS & TEXT HANDLERS
 # ==========================================
 def _parse_ref_id(text):
     if not text:
@@ -975,7 +1100,7 @@ def handle_start(message):
     if message.chat and message.chat.type != "private":
         send_styled_message(
             message.chat.id,
-            "🤝⚡ <b>NX DARK™ Refer &amp; Earn Bot</b>\n\nপ্রাইভেট চ্যাটে <b>/start</b> দিন।",
+            "🤝⚡ <b>NX DARK™ Taka Refer &amp; Earn Bot</b>\n\nপ্রাইভেট চ্যাটে <b>/start</b> দিন।",
             reply_to_message_id=message.message_id,
         )
         return
@@ -991,14 +1116,15 @@ def handle_start(message):
         return
 
     ref_status = credit_referral_if_eligible(uid, user_obj=user)
+    if ref_status in ("self_refer_banned", "device_multi_banned"):
+        return
+
     notes = []
-    if is_new and WELCOME_BONUS_COINS > 0:
-        notes.append(f"Welcome +{WELCOME_BONUS_COINS}c")
+    if is_new and WELCOME_BONUS_TAKA > 0:
+        notes.append(f"Welcome +{fmt_taka(WELCOME_BONUS_TAKA)}")
     if ref_status == "credited":
-        notes.append(f"Refer +{REFERRAL_REWARD_COINS}c credited")
-    elif ref_status == "device_limit":
-        notes.append(f"Device limit ({MAX_REFERS_PER_DEVICE}/device) reached")
-    note_str = f"\n\n• <b>Status:</b> <code>{esc(' | '.join(notes))}</code>" if notes else ""
+        notes.append(f"Refer +{fmt_taka(REFER_REWARD_TAKA)} credited")
+    note_str = f"\n\n• <b>Bonus:</b> <code>{esc(' | '.join(notes))}</code>" if notes else ""
 
     send_styled_message(
         message.chat.id,
@@ -1016,7 +1142,8 @@ def handle_start(message):
 @bot.message_handler(func=lambda m: bool(m.text), content_types=["text"])
 def handle_text(message):
     global withdraw_counter
-    global REFERRAL_REWARD_COINS, DAILY_BONUS_COINS, MIN_WITHDRAW_COINS
+    global REFER_REWARD_TAKA, WELCOME_BONUS_TAKA, DAILY_BONUS_TAKA, MIN_WITHDRAW_TAKA
+    global FORCE_CHANNEL_ID
 
     if message.chat and message.chat.type != "private":
         return
@@ -1060,12 +1187,12 @@ def handle_text(message):
                 ensure_user(target_uid)
                 with state_lock:
                     admin_input_sessions[uid] = {"action": "ADJ_AMT", "target_uid": target_uid, "panel_msg_id": panel_mid}
-                send_styled_message(message.chat.id, f"💼 <code>{target_uid}</code> — কয়েন লিখুন (যেমন: <code>+100</code> বা <code>-50</code>)।", reply_to_message_id=message.message_id)
+                send_styled_message(message.chat.id, f"💼 <code>{target_uid}</code> — টাকা লিখুন (যেমন: <code>+10</code> বা <code>-5</code>)।", reply_to_message_id=message.message_id)
                 return
 
             if act == "ADJ_AMT":
                 try:
-                    delta = int(txt.replace(",", ""))
+                    delta = float(txt.replace(",", ""))
                 except ValueError:
                     send_styled_message(message.chat.id, "😅 সঠিক সংখ্যা লিখুন।", reply_to_message_id=message.message_id)
                     return
@@ -1073,11 +1200,39 @@ def handle_text(message):
                 ensure_user(target_uid)
                 with state_lock:
                     admin_input_sessions.pop(uid, None)
-                    user_coins[target_uid] = max(0, user_coins.get(target_uid, 0) + delta)
-                    new_bal = user_coins[target_uid]
+                    new_bal = round(max(0.0, user_balance_taka.get(target_uid, 0.0) + delta), 2)
+                    user_balance_taka[target_uid] = new_bal
                 save_state()
-                _done(f"✅ <code>{target_uid}</code> → <code>{new_bal} Coins</code>")
-                send_styled_message(target_uid, f"💼✨ আপনার ওয়ালেট আপডেট হয়েছে: <code>{new_bal} Coins</code>")
+                _done(f"✅ <code>{target_uid}</code> → <code>{esc(fmt_taka(new_bal))}</code>")
+                send_styled_message(target_uid, f"💼✨ আপনার ওয়ালেট আপডেট হয়েছে: <code>{esc(fmt_taka(new_bal))}</code>")
+                return
+
+            if act == "SET_RATES":
+                parts = txt.split()
+                if len(parts) != 4:
+                    send_styled_message(message.chat.id, "😅 ফরম্যাট: <code>refer welcome daily min_wd</code> (যেমন: <code>2 2 1 20</code>)", reply_to_message_id=message.message_id)
+                    return
+                try:
+                    r_v, w_v, d_v, m_v = [float(x) for x in parts]
+                except ValueError:
+                    send_styled_message(message.chat.id, "😅 সঠিক সংখ্যা লিখুন।", reply_to_message_id=message.message_id)
+                    return
+                with state_lock:
+                    admin_input_sessions.pop(uid, None)
+                    REFER_REWARD_TAKA = r_v
+                    WELCOME_BONUS_TAKA = w_v
+                    DAILY_BONUS_TAKA = d_v
+                    MIN_WITHDRAW_TAKA = m_v
+                save_state()
+                _done("✅ Taka rates updated.")
+                return
+
+            if act == "SET_CH_ID":
+                with state_lock:
+                    admin_input_sessions.pop(uid, None)
+                    FORCE_CHANNEL_ID = txt.strip()
+                save_state()
+                _done(f"✅ Channel ID set to <code>{esc(txt.strip())}</code>")
                 return
 
             if act == "BROADCAST":
@@ -1095,58 +1250,44 @@ def handle_text(message):
                 code = txt.upper().replace(" ", "")
                 with state_lock:
                     admin_input_sessions[uid] = {"action": "GIFT_BONUS", "code": code, "panel_msg_id": panel_mid}
-                send_styled_message(message.chat.id, f"🎁 <code>{esc(code)}</code> — কত Coins বোনাস?", reply_to_message_id=message.message_id)
+                send_styled_message(message.chat.id, f"🎁 <code>{esc(code)}</code> — কত টাকা বোনাস?", reply_to_message_id=message.message_id)
                 return
 
             if act == "GIFT_BONUS":
-                if not txt.isdigit() or int(txt) <= 0:
-                    send_styled_message(message.chat.id, "😅 সঠিক সংখ্যা লিখুন।", reply_to_message_id=message.message_id)
+                try:
+                    bonus = float(txt)
+                    if bonus <= 0:
+                        raise ValueError()
+                except ValueError:
+                    send_styled_message(message.chat.id, "😅 সঠিক টাকার পরিমাণ লিখুন।", reply_to_message_id=message.message_id)
                     return
                 code = sess["code"]
-                bonus = int(txt)
                 with state_lock:
                     admin_input_sessions.pop(uid, None)
-                    gift_codes[code] = {"bonus_coins": bonus, "max_claims": 200, "claimed_by": set()}
+                    gift_codes[code] = {"bonus_taka": bonus, "max_claims": 200, "claimed_by": set()}
                 save_state()
-                _done(f"✅ Gift <code>{esc(code)}</code> (+{bonus}c) তৈরি হয়েছে।")
+                _done(f"✅ Gift <code>{esc(code)}</code> (+{esc(fmt_taka(bonus))}) তৈরি হয়েছে।")
                 return
 
             if act == "BAN_UID":
                 if not txt.isdigit():
                     send_styled_message(message.chat.id, "😅 সঠিক User ID লিখুন।", reply_to_message_id=message.message_id)
                     return
-                target_uid = int(txt)
+                ban_user_internal(int(txt), "Banned by admin")
                 with state_lock:
                     admin_input_sessions.pop(uid, None)
-                    banned_users[target_uid] = {"reason": "Rule violation"}
-                save_state()
-                _done(f"🚫 Banned <code>{target_uid}</code>")
+                _done(f"🚫 Banned <code>{txt}</code>")
                 return
 
             if act == "UNBAN_UID":
                 if not txt.isdigit():
                     send_styled_message(message.chat.id, "😅 সঠিক User ID লিখুন।", reply_to_message_id=message.message_id)
                     return
-                target_uid = int(txt)
                 with state_lock:
                     admin_input_sessions.pop(uid, None)
-                    banned_users.pop(target_uid, None)
+                    banned_users.pop(int(txt), None)
                 save_state()
-                _done(f"✅ Unbanned <code>{target_uid}</code>")
-                return
-
-            if act == "SET_REWARDS":
-                parts = txt.split()
-                if len(parts) != 3 or not all(p.isdigit() for p in parts):
-                    send_styled_message(message.chat.id, "😅 ফরম্যাট: <code>refer daily min_withdraw</code> (যেমন: <code>50 20 200</code>)", reply_to_message_id=message.message_id)
-                    return
-                with state_lock:
-                    admin_input_sessions.pop(uid, None)
-                    REFERRAL_REWARD_COINS = int(parts[0])
-                    DAILY_BONUS_COINS = int(parts[1])
-                    MIN_WITHDRAW_COINS = int(parts[2])
-                save_state()
-                _done("✅ Rewards updated.")
+                _done(f"✅ Unbanned <code>{txt}</code>")
                 return
 
             if act == "WD_REJECT_REASON":
@@ -1156,12 +1297,12 @@ def handle_text(message):
                     w_data = pending_withdraws.pop(wid, None)
                 if w_data:
                     t_uid = int(w_data["user_id"])
-                    amt = int(w_data["coins"])
+                    amt = float(w_data["taka"])
                     ensure_user(t_uid)
                     with state_lock:
-                        user_coins[t_uid] = user_coins.get(t_uid, 0) + amt
+                        user_balance_taka[t_uid] = round(user_balance_taka.get(t_uid, 0.0) + amt, 2)
                     save_state()
-                    send_styled_message(t_uid, f"❌⚠️ Withdraw <code>{esc(wid)}</code> rejected ({esc(txt)}).\n\n<code>{amt} Coins</code> refunded.")
+                    send_styled_message(t_uid, f"❌⚠️ Withdraw <code>{esc(wid)}</code> rejected ({esc(txt)}).\n\n<code>{esc(fmt_taka(amt))}</code> refunded.")
                 _done(f"❌ Rejected <code>{esc(wid)}</code> &amp; refunded.")
                 return
 
@@ -1175,7 +1316,7 @@ def handle_text(message):
         send_styled_message(message.chat.id, res, reply_markup=get_main_reply_keyboard(), reply_to_message_id=message.message_id)
         return
 
-    # Withdraw flow
+    # Withdraw flow (Taka)
     with state_lock:
         ws = withdraw_sessions.get(uid)
     if ws:
@@ -1199,28 +1340,29 @@ def handle_text(message):
             with state_lock:
                 ws["number"] = digits
                 ws["step"] = "AMOUNT"
-                bal = user_coins.get(uid, 0)
+                bal = user_balance_taka.get(uid, 0.0)
             send_styled_message(
                 message.chat.id,
-                f"💰🚀 কত Coins উইথড্র করতে চান?\n\n• <b>Min:</b> <code>{MIN_WITHDRAW_COINS}</code>\n• <b>Balance:</b> <code>{bal}</code>",
+                f"💰🚀 কত টাকা উইথড্র করতে চান?\n\n• <b>Min:</b> <code>{esc(fmt_taka(MIN_WITHDRAW_TAKA))}</code>\n• <b>Balance:</b> <code>{esc(fmt_taka(bal))}</code>",
                 reply_to_message_id=message.message_id,
             )
             return
 
         if step == "AMOUNT":
-            if not txt.isdigit():
-                send_styled_message(message.chat.id, "😅 সংখ্যায় Coins লিখুন।", reply_to_message_id=message.message_id)
+            try:
+                amt = float(txt)
+            except ValueError:
+                send_styled_message(message.chat.id, "😅 সংখ্যায় টাকা লিখুন।", reply_to_message_id=message.message_id)
                 return
-            amt = int(txt)
             with state_lock:
-                bal = user_coins.get(uid, 0)
-                if amt < MIN_WITHDRAW_COINS:
-                    send_styled_message(message.chat.id, f"⚠️ মিনিমাম <code>{MIN_WITHDRAW_COINS} Coins</code> লাগবে।", reply_to_message_id=message.message_id)
+                bal = user_balance_taka.get(uid, 0.0)
+                if amt < float(MIN_WITHDRAW_TAKA):
+                    send_styled_message(message.chat.id, f"⚠️ মিনিমাম <code>{esc(fmt_taka(MIN_WITHDRAW_TAKA))}</code> লাগবে।", reply_to_message_id=message.message_id)
                     return
                 if amt > bal:
-                    send_styled_message(message.chat.id, f"❌ ব্যালেন্স কম ({bal} Coins)।", reply_to_message_id=message.message_id)
+                    send_styled_message(message.chat.id, f"❌ ব্যালেন্স কম (<code>{esc(fmt_taka(bal))}</code>)।", reply_to_message_id=message.message_id)
                     return
-                user_coins[uid] = bal - amt
+                user_balance_taka[uid] = round(bal - amt, 2)
                 withdraw_counter += 1
                 wid = f"WD{withdraw_counter}"
                 w_data = {
@@ -1229,8 +1371,7 @@ def handle_text(message):
                     "user_name": get_user_name(uid),
                     "method": ws["method"],
                     "number": ws["number"],
-                    "coins": amt,
-                    "bdt": round(calculate_bdt(amt), 2),
+                    "taka": round(amt, 2),
                 }
                 pending_withdraws[wid] = w_data
                 withdraw_sessions.pop(uid, None)
@@ -1239,7 +1380,7 @@ def handle_text(message):
                 message.chat.id,
                 "✅🚀 <b>Withdraw Submitted</b>\n\n"
                 f"• <b>ID:</b> <code>{wid}</code>\n\n"
-                f"• <b>Amount:</b> <code>{amt} Coins (~৳{w_data['bdt']:.2f})</code>",
+                f"• <b>Amount:</b> <code>{esc(fmt_taka(amt))}</code>",
                 reply_markup=get_main_reply_keyboard(),
                 reply_to_message_id=message.message_id,
             )
@@ -1250,7 +1391,7 @@ def handle_text(message):
                     f"• <b>ID:</b> <code>{wid}</code>\n\n"
                     f"• <b>User:</b> <code>{esc(w_data['user_name'])}</code> (<code>{uid}</code>)\n\n"
                     f"• <b>Method:</b> <code>{w_data['method']}</code> — <code>{w_data['number']}</code>\n\n"
-                    f"• <b>Amount:</b> <code>{amt} Coins (~৳{w_data['bdt']:.2f})</code>",
+                    f"• <b>Amount:</b> <code>{esc(fmt_taka(amt))}</code>",
                     reply_markup={
                         "inline_keyboard": [[
                             {"text": "✅ Approve", "callback_data": f"wd_app_{wid}", "style": "success"},
@@ -1267,14 +1408,12 @@ def handle_text(message):
         link = build_refer_link(uid)
         with state_lock:
             refs = user_refer_count.get(uid, 0)
-            dev_id = user_device_map.get(uid, "dev_default")
-            dev_used = len(device_refer_history.get(dev_id, []))
         send_styled_message(
             message.chat.id,
             "<b>🤝🔥 REFER &amp; EARN</b>\n\n"
-            f"• <b>Reward:</b> <code>+{REFERRAL_REWARD_COINS} Coins</code> per valid refer\n\n"
+            f"• <b>Reward:</b> <code>{esc(fmt_taka(REFER_REWARD_TAKA))}</code> per valid refer\n\n"
             f"• <b>Your Refers:</b> <code>{refs}</code>\n\n"
-            f"• <b>Device Quota:</b> <code>{dev_used}/{MAX_REFERS_PER_DEVICE}</code> (1 Phone = 2 Refers)\n\n"
+            "• <b>Self-Refer Rule:</b> Same device 2nd account = Auto Ban\n\n"
             f"• <b>Link:</b> <code>{esc(link)}</code>",
             reply_markup=get_main_reply_keyboard(),
             reply_to_message_id=message.message_id,
@@ -1287,12 +1426,12 @@ def handle_text(message):
     elif txt == "🎟️✨ GIFT CODE":
         with state_lock:
             waiting_gift_users.add(uid)
-        send_styled_message(message.chat.id, "🎟️✨ আপনার <b>Gift Code</b> লিখুন (যেমন: <code>FREE50</code>)।", reply_to_message_id=message.message_id)
+        send_styled_message(message.chat.id, "🎟️✨ আপনার <b>Gift Code</b> লিখুন (যেমন: <code>FREE2</code>)।", reply_to_message_id=message.message_id)
     elif txt == "💸🚀 WITHDRAW":
         with state_lock:
-            bal = user_coins.get(uid, 0)
-            if bal < MIN_WITHDRAW_COINS:
-                send_styled_message(message.chat.id, f"⚠️ মিনিমাম <code>{MIN_WITHDRAW_COINS} Coins</code> লাগবে।\n\nআপনার ব্যালেন্স: <code>{bal} Coins</code>।", reply_to_message_id=message.message_id)
+            bal = user_balance_taka.get(uid, 0.0)
+            if bal < float(MIN_WITHDRAW_TAKA):
+                send_styled_message(message.chat.id, f"⚠️ মিনিমাম <code>{esc(fmt_taka(MIN_WITHDRAW_TAKA))}</code> লাগবে।\n\nআপনার ব্যালেন্স: <code>{esc(fmt_taka(bal))}</code>।", reply_to_message_id=message.message_id)
                 return
             withdraw_sessions[uid] = {"step": "METHOD"}
         send_styled_message(message.chat.id, "💸 উইথড্র মেথড লিখুন: <code>BKASH</code> অথবা <code>NAGAD</code>।", reply_to_message_id=message.message_id)
@@ -1313,6 +1452,8 @@ def handle_text(message):
 
 @bot.callback_query_handler(func=lambda call: True)
 def handle_callback(call):
+    global ENABLE_CHANNEL_LOCK, SAME_DEVICE_SELF_REFER_BAN
+
     if not guard_not_banned(call, is_callback=True):
         return
     user = call.from_user
@@ -1323,18 +1464,55 @@ def handle_callback(call):
     data = call.data or ""
 
     if data == "verify_join":
-        if verify_channel_member(user, fallback=True):
+        st = check_channel_membership_status(user)
+        if st == "verified":
             ref_status = credit_referral_if_eligible(uid, user_obj=user)
+            if ref_status in ("self_refer_banned", "device_multi_banned"):
+                return
             bot.answer_callback_query(call.id, "✅ Verified!")
             try:
                 if call.message:
                     bot.delete_message(chat_id, msg_id)
             except Exception:
                 pass
-            note = f"\n\n• <b>Refer Bonus:</b> <code>+{REFERRAL_REWARD_COINS}c</code> credited!" if ref_status == "credited" else ""
+            note = f"\n\n• <b>Refer Bonus:</b> <code>+{esc(fmt_taka(REFER_REWARD_TAKA))}</code> credited!" if ref_status == "credited" else ""
             send_styled_message(chat_id, build_welcome_text(uid, extra_note=note), reply_markup=get_main_reply_keyboard())
+        elif st == "pending_review":
+            bot.answer_callback_query(call.id, "⏳ প্রাইভেট চ্যানেল রিকোয়েস্ট রিভিউ হচ্ছে!", show_alert=True)
         else:
             bot.answer_callback_query(call.id, "❌ আগে চ্যানেলে জয়েন করুন!", show_alert=True)
+        return
+
+    if data.startswith("jr_app_") or data.startswith("jr_rej_"):
+        if not is_admin_user(user):
+            return
+        is_app = data.startswith("jr_app_")
+        target_uid = int(data.replace("jr_app_", "", 1) if is_app else data.replace("jr_rej_", "", 1))
+        ch_id = FORCE_CHANNEL_ID.strip()
+        if is_app:
+            if ch_id:
+                try:
+                    bot.approve_chat_join_request(ch_id, target_uid)
+                except Exception:
+                    pass
+            with state_lock:
+                join_requested_users.discard(target_uid)
+                verified_users.add(target_uid)
+            save_state()
+            bot.answer_callback_query(call.id, "✅ Approved!")
+            edit_styled_message(chat_id, msg_id, f"✅ Approved join request for <code>{target_uid}</code>.")
+            send_styled_message(target_uid, "🎉✅ আপনার প্রাইভেট চ্যানেল জয়েন রিকোয়েস্ট অ্যাপ্রুভ হয়েছে! এখন <b>/start</b> দিন।")
+        else:
+            if ch_id:
+                try:
+                    bot.decline_chat_join_request(ch_id, target_uid)
+                except Exception:
+                    pass
+            with state_lock:
+                join_requested_users.discard(target_uid)
+            save_state()
+            bot.answer_callback_query(call.id, "❌ Declined!")
+            edit_styled_message(chat_id, msg_id, f"❌ Declined join request for <code>{target_uid}</code>.")
         return
 
     if data.startswith("wd_app_") or data.startswith("wd_rej_"):
@@ -1350,8 +1528,8 @@ def handle_callback(call):
                 return
             save_state()
             bot.answer_callback_query(call.id, "✅ Approved!")
-            edit_styled_message(chat_id, msg_id, f"✅ Approved <code>{esc(wid)}</code> ({w['coins']}c → {w['user_id']}).")
-            send_styled_message(int(w["user_id"]), f"🎉🚀 Withdraw <code>{esc(wid)}</code> (<code>{w['coins']} Coins</code>) approved &amp; sent!")
+            edit_styled_message(chat_id, msg_id, f"✅ Approved <code>{esc(wid)}</code> ({esc(fmt_taka(w['taka']))} → {w['user_id']}).")
+            send_styled_message(int(w["user_id"]), f"🎉🚀 Withdraw <code>{esc(wid)}</code> (<code>{esc(fmt_taka(w['taka']))}</code>) approved &amp; sent!")
         else:
             with state_lock:
                 if wid not in pending_withdraws:
@@ -1377,19 +1555,37 @@ def handle_callback(call):
                 return
             lines = ["<b>💸🔥 PENDING WITHDRAWS</b>\n"]
             for w in items:
-                lines.append(f"• <code>{w['wid']}</code> — <code>{w['user_id']}</code> | {w['method']} <code>{w['number']}</code> | <code>{w['coins']}c</code>")
+                lines.append(f"• <code>{w['wid']}</code> — <code>{w['user_id']}</code> | {w['method']} <code>{w['number']}</code> | <code>{esc(fmt_taka(w['taka']))}</code>")
             edit_styled_message(chat_id, msg_id, "\n".join(lines), reply_markup=with_back_button({}))
         elif data == "adm_users":
             with state_lock:
                 uids = sorted(all_known_users)[:40]
                 lines = [f"<b>👥✨ USERS ({len(all_known_users)})</b>\n"]
                 for i, u in enumerate(uids, 1):
-                    lines.append(f"{i}. <code>{u}</code> — {esc(user_display_names.get(u, ''))} | <code>{user_coins.get(u, 0)}c</code> | Ref:<code>{user_refer_count.get(u, 0)}</code>")
+                    lines.append(f"{i}. <code>{u}</code> — {esc(user_display_names.get(u, ''))} | <code>{esc(fmt_taka(user_balance_taka.get(u, 0.0)))}</code> | Ref:<code>{user_refer_count.get(u, 0)}</code>")
             edit_styled_message(chat_id, msg_id, "\n".join(lines), reply_markup=with_back_button({}))
-        elif data == "adm_adj_coins":
+        elif data == "adm_adj_taka":
             with state_lock:
                 admin_input_sessions[uid] = {"action": "ADJ_UID", "panel_msg_id": msg_id}
             edit_styled_message(chat_id, msg_id, "💼 User ID লিখুন।", reply_markup=with_back_button({}))
+        elif data == "adm_set_rates":
+            with state_lock:
+                admin_input_sessions[uid] = {"action": "SET_RATES", "panel_msg_id": msg_id}
+            edit_styled_message(chat_id, msg_id, "💰 লিখুন: <code>refer welcome daily min_wd</code> (যেমন: <code>2 2 1 20</code>)", reply_markup=with_back_button({}))
+        elif data == "adm_set_ch_id":
+            with state_lock:
+                admin_input_sessions[uid] = {"action": "SET_CH_ID", "panel_msg_id": msg_id}
+            edit_styled_message(chat_id, msg_id, "📢 চ্যানেলের <code>-100...</code> ID লিখুন (বটকে Admin রাখতে হবে)।", reply_markup=with_back_button({}))
+        elif data == "adm_toggle_lock":
+            with state_lock:
+                ENABLE_CHANNEL_LOCK = not ENABLE_CHANNEL_LOCK
+            save_state()
+            edit_styled_message(chat_id, msg_id, build_admin_panel_text(uid), reply_markup=get_admin_markup())
+        elif data == "adm_toggle_ban":
+            with state_lock:
+                SAME_DEVICE_SELF_REFER_BAN = not SAME_DEVICE_SELF_REFER_BAN
+            save_state()
+            edit_styled_message(chat_id, msg_id, build_admin_panel_text(uid), reply_markup=get_admin_markup())
         elif data == "adm_broadcast":
             with state_lock:
                 admin_input_sessions[uid] = {"action": "BROADCAST", "panel_msg_id": msg_id}
@@ -1401,7 +1597,7 @@ def handle_callback(call):
         elif data == "adm_gift_list":
             with state_lock:
                 lines = ["<b>🎁💎 GIFT CODES</b>\n"] + [
-                    f"• <code>{esc(k)}</code> → +{v['bonus_coins']}c ({len(v.get('claimed_by', set()))}/{v.get('max_claims', 200)})"
+                    f"• <code>{esc(k)}</code> → +{esc(fmt_taka(v['bonus_taka']))} ({len(v.get('claimed_by', set()))}/{v.get('max_claims', 200)})"
                     for k, v in gift_codes.items()
                 ]
             edit_styled_message(chat_id, msg_id, "\n".join(lines), reply_markup=with_back_button({}))
@@ -1413,10 +1609,14 @@ def handle_callback(call):
             with state_lock:
                 admin_input_sessions[uid] = {"action": "UNBAN_UID", "panel_msg_id": msg_id}
             edit_styled_message(chat_id, msg_id, "✅ Unban করার User ID লিখুন।", reply_markup=with_back_button({}))
-        elif data == "adm_set_rewards":
+        elif data == "adm_joins":
             with state_lock:
-                admin_input_sessions[uid] = {"action": "SET_REWARDS", "panel_msg_id": msg_id}
-            edit_styled_message(chat_id, msg_id, "⚙️ লিখুন: <code>refer daily min_withdraw</code> (যেমন: <code>50 20 200</code>)", reply_markup=with_back_button({}))
+                reqs = sorted(join_requested_users)
+            if not reqs:
+                edit_styled_message(chat_id, msg_id, "📭 কোনো পেন্ডিং জয়েন রিকোয়েস্ট নেই।", reply_markup=with_back_button({}))
+                return
+            lines = ["<b>⏳🔒 PENDING JOIN REQUESTS</b>\n"] + [f"• <code>{u}</code> — {esc(get_user_name(u))}" for u in reqs[:30]]
+            edit_styled_message(chat_id, msg_id, "\n".join(lines), reply_markup=with_back_button({}))
         elif data == "adm_backup":
             save_state(make_backup=True)
             bot.answer_callback_query(call.id, "💾 Backup saved!")
@@ -1431,7 +1631,7 @@ def handle_callback(call):
         edit_styled_message(
             chat_id,
             msg_id,
-            f"🤝🔥 <b>Your Refer Link:</b>\n\n<code>{esc(build_refer_link(uid))}</code>\n\n📱 <b>Rule:</b> 1 Device = Max {MAX_REFERS_PER_DEVICE} Refers",
+            f"🤝🔥 <b>Your Refer Link:</b>\n\n<code>{esc(build_refer_link(uid))}</code>\n\n💰 <b>Reward:</b> {esc(fmt_taka(REFER_REWARD_TAKA))}/refer",
             reply_markup=get_user_inline_markup(uid),
         )
     elif data == "usr_daily":
@@ -1440,9 +1640,9 @@ def handle_callback(call):
         edit_styled_message(chat_id, msg_id, res, reply_markup=get_user_inline_markup(uid))
     elif data == "usr_withdraw":
         with state_lock:
-            bal = user_coins.get(uid, 0)
-            if bal < MIN_WITHDRAW_COINS:
-                bot.answer_callback_query(call.id, f"⚠️ Min {MIN_WITHDRAW_COINS} Coins!", show_alert=True)
+            bal = user_balance_taka.get(uid, 0.0)
+            if bal < float(MIN_WITHDRAW_TAKA):
+                bot.answer_callback_query(call.id, f"⚠️ Min {fmt_taka(MIN_WITHDRAW_TAKA)}!", show_alert=True)
                 return
             withdraw_sessions[uid] = {"step": "METHOD"}
         bot.answer_callback_query(call.id, "💸 Withdraw")
@@ -1458,7 +1658,7 @@ def handle_callback(call):
 def register_commands():
     try:
         bot.set_my_commands([
-            types.BotCommand("start", "Start & refer dashboard"),
+            types.BotCommand("start", "Start & taka refer dashboard"),
             types.BotCommand("help", "How to earn"),
         ])
     except Exception:
@@ -1476,6 +1676,12 @@ def start_polling():
                 timeout=25,
                 long_polling_timeout=20,
                 skip_pending=False,
+                allowed_updates=[
+                    "message",
+                    "callback_query",
+                    "chat_join_request",
+                    "my_chat_member",
+                ],
             )
             wait = 2
         except ApiTelegramException as e:

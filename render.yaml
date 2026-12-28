@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: nx-dark-refer-earn-bot
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python3 bot.py
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: STATE_FILE
+        value: /tmp/refer_earn_state.json

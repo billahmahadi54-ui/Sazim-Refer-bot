@@ -3,6 +3,7 @@ import json
 import html
 import time
 import hashlib
+import sqlite3
 import logging
 import threading
 from datetime import datetime, timezone, timedelta
@@ -29,7 +30,7 @@ ADMIN_USERNAMES = {
 SUPPORT_USERNAME = "@HABIBUR_TRADER0"
 
 SECRET_ADMIN_COMMAND = "/admn22110"
-CODE_VERSION = os.environ.get("BOT_CODE_VERSION", "v2026.12.29-bn-bold-v3").strip()
+CODE_VERSION = os.environ.get("BOT_CODE_VERSION", "v2026.12.29-sqlite-persist").strip()
 
 # টাকা ভিত্তিক পুরস্কার সেটিংস
 REFER_REWARD_TAKA = 2.0
@@ -49,10 +50,12 @@ PRIVATE_CHANNEL_MODE = True
 
 DHAKA_TZ = timezone(timedelta(hours=6))
 
-DEFAULT_STATE_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "refer_earn_taka_state.json"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_DB_PATH = os.path.join(BASE_DIR, "refer_earn_taka.db")
+DB_FILE = os.environ.get("DB_FILE", DEFAULT_DB_PATH)
+LEGACY_STATE_FILE = os.environ.get(
+    "STATE_FILE", os.path.join(BASE_DIR, "refer_earn_taka_state.json")
 )
-STATE_FILE = os.environ.get("STATE_FILE", DEFAULT_STATE_PATH)
 
 logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
@@ -308,9 +311,10 @@ def start_self_keepalive():
 
 
 # ==========================================
-# ডেটা সংরক্ষণ ও লোড
+# SQLITE স্থায়ী স্টোরেজ (WAL + তাৎক্ষণিক সেভ)
 # ==========================================
 state_lock = threading.Lock()
+db_conn = None
 
 all_known_users = set()
 verified_users = set()
@@ -339,64 +343,236 @@ withdraw_counter = 0
 admin_input_sessions = {}
 
 
+def init_db():
+    global db_conn
+    parent = os.path.dirname(DB_FILE)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = sqlite3.connect(DB_FILE, check_same_thread=False, timeout=30.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS meta (
+            k TEXT PRIMARY KEY,
+            v TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS users (
+            uid INTEGER PRIMARY KEY,
+            display_name TEXT NOT NULL,
+            username TEXT NOT NULL DEFAULT '',
+            balance_taka REAL NOT NULL DEFAULT 0.0,
+            earned_taka REAL NOT NULL DEFAULT 0.0,
+            refer_count INTEGER NOT NULL DEFAULT 0,
+            daily_claim_date TEXT NOT NULL DEFAULT '',
+            device_id TEXT NOT NULL DEFAULT '',
+            verified INTEGER NOT NULL DEFAULT 0,
+            join_requested INTEGER NOT NULL DEFAULT 0,
+            banned_reason TEXT NOT NULL DEFAULT '',
+            banned_at TEXT NOT NULL DEFAULT '',
+            pending_referrer INTEGER DEFAULT NULL,
+            rewarded_refer INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS device_accounts (
+            device_id TEXT NOT NULL,
+            uid INTEGER NOT NULL,
+            PRIMARY KEY (device_id, uid)
+        );
+        CREATE TABLE IF NOT EXISTS withdraws (
+            wid TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            user_name TEXT NOT NULL,
+            method TEXT NOT NULL,
+            number TEXT NOT NULL,
+            taka REAL NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+        );
+        """
+    )
+    conn.commit()
+    db_conn = conn
+
+
+def _set_meta(conn, k, v):
+    conn.execute(
+        "INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+        (str(k), json.dumps(v, ensure_ascii=False)),
+    )
+
+
+def persist_user_row(uid):
+    uid = int(uid)
+    if db_conn is None:
+        return
+    with state_lock:
+        b = banned_users.get(uid) or {}
+        row = (
+            uid,
+            user_display_names.get(uid, f"ব্যবহারকারী {uid}"),
+            user_usernames.get(uid, ""),
+            float(user_balance_taka.get(uid, 0.0)),
+            float(user_earned_taka.get(uid, 0.0)),
+            int(user_refer_count.get(uid, 0)),
+            str(user_daily_claim_date.get(uid, "")),
+            str(user_device_map.get(uid, "")),
+            1 if uid in verified_users else 0,
+            1 if uid in join_requested_users else 0,
+            str(b.get("reason", "")),
+            str(b.get("banned_at", "")),
+            int(pending_referrer_of[uid]) if uid in pending_referrer_of else None,
+            1 if uid in rewarded_referrals else 0,
+        )
+        dev_id = user_device_map.get(uid, "")
+        try:
+            db_conn.execute(
+                """
+                INSERT INTO users(
+                    uid, display_name, username, balance_taka, earned_taka,
+                    refer_count, daily_claim_date, device_id, verified,
+                    join_requested, banned_reason, banned_at, pending_referrer, rewarded_refer
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(uid) DO UPDATE SET
+                    display_name=excluded.display_name,
+                    username=excluded.username,
+                    balance_taka=excluded.balance_taka,
+                    earned_taka=excluded.earned_taka,
+                    refer_count=excluded.refer_count,
+                    daily_claim_date=excluded.daily_claim_date,
+                    device_id=excluded.device_id,
+                    verified=excluded.verified,
+                    join_requested=excluded.join_requested,
+                    banned_reason=excluded.banned_reason,
+                    banned_at=excluded.banned_at,
+                    pending_referrer=excluded.pending_referrer,
+                    rewarded_refer=excluded.rewarded_refer
+                """,
+                row,
+            )
+            if dev_id:
+                db_conn.execute(
+                    "INSERT OR IGNORE INTO device_accounts(device_id, uid) VALUES(?, ?)",
+                    (dev_id, uid),
+                )
+            db_conn.commit()
+        except Exception as e:
+            logging.warning(f"persist_user_row error for {uid}: {e}")
+
+
+def persist_withdraw_row(wid, w_data=None, status="pending"):
+    if db_conn is None:
+        return
+    with state_lock:
+        try:
+            if w_data is None:
+                db_conn.execute("DELETE FROM withdraws WHERE wid=?", (wid,))
+            else:
+                db_conn.execute(
+                    """
+                    INSERT INTO withdraws(wid, user_id, user_name, method, number, taka, status)
+                    VALUES(?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(wid) DO UPDATE SET status=excluded.status
+                    """,
+                    (
+                        wid,
+                        int(w_data["user_id"]),
+                        str(w_data["user_name"]),
+                        str(w_data["method"]),
+                        str(w_data["number"]),
+                        float(w_data["taka"]),
+                        status,
+                    ),
+                )
+            _set_meta(db_conn, "withdraw_counter", int(withdraw_counter))
+            db_conn.commit()
+        except Exception as e:
+            logging.warning(f"persist_withdraw_row error for {wid}: {e}")
+
+
 def save_state(make_backup=False):
-    try:
-        with state_lock:
-            payload = {
-                "code_version": CODE_VERSION,
-                "settings": {
-                    "support_username": SUPPORT_USERNAME,
-                    "refer_reward_taka": REFER_REWARD_TAKA,
-                    "welcome_bonus_taka": WELCOME_BONUS_TAKA,
-                    "daily_bonus_taka": DAILY_BONUS_TAKA,
-                    "min_withdraw_taka": MIN_WITHDRAW_TAKA,
-                    "same_device_self_refer_ban": SAME_DEVICE_SELF_REFER_BAN,
-                    "max_accounts_per_device_for_refer": MAX_ACCOUNTS_PER_DEVICE_FOR_REFER,
-                    "force_channel_url": FORCE_CHANNEL_URL,
-                    "force_channel_id": FORCE_CHANNEL_ID,
-                    "enable_channel_lock": ENABLE_CHANNEL_LOCK,
-                    "private_channel_mode": PRIVATE_CHANNEL_MODE,
-                },
-                "all_known_users": list(all_known_users),
-                "verified_users": list(verified_users),
-                "join_requested_users": list(join_requested_users),
-                "banned_users": {str(k): v for k, v in banned_users.items()},
-                "user_display_names": {str(k): v for k, v in user_display_names.items()},
-                "user_usernames": {str(k): v for k, v in user_usernames.items()},
-                "user_balance_taka": {str(k): float(v) for k, v in user_balance_taka.items()},
-                "user_refer_count": {str(k): int(v) for k, v in user_refer_count.items()},
-                "user_earned_taka": {str(k): float(v) for k, v in user_earned_taka.items()},
-                "user_daily_claim_date": {str(k): v for k, v in user_daily_claim_date.items()},
-                "user_device_map": {str(k): v for k, v in user_device_map.items()},
-                "device_accounts": {str(k): list(v) for k, v in device_accounts.items()},
-                "pending_referrer_of": {str(k): int(v) for k, v in pending_referrer_of.items()},
-                "rewarded_referrals": list(rewarded_referrals),
-                "pending_withdraws": pending_withdraws,
-                "withdraw_counter": withdraw_counter,
+    if db_conn is None:
+        return
+    with state_lock:
+        try:
+            settings_obj = {
+                "support_username": SUPPORT_USERNAME,
+                "refer_reward_taka": REFER_REWARD_TAKA,
+                "welcome_bonus_taka": WELCOME_BONUS_TAKA,
+                "daily_bonus_taka": DAILY_BONUS_TAKA,
+                "min_withdraw_taka": MIN_WITHDRAW_TAKA,
+                "same_device_self_refer_ban": SAME_DEVICE_SELF_REFER_BAN,
+                "max_accounts_per_device_for_refer": MAX_ACCOUNTS_PER_DEVICE_FOR_REFER,
+                "force_channel_url": FORCE_CHANNEL_URL,
+                "force_channel_id": FORCE_CHANNEL_ID,
+                "enable_channel_lock": ENABLE_CHANNEL_LOCK,
+                "private_channel_mode": PRIVATE_CHANNEL_MODE,
             }
-        parent = os.path.dirname(STATE_FILE)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp = f"{STATE_FILE}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, STATE_FILE)
-        if make_backup:
-            with open(f"{STATE_FILE}.bak", "w", encoding="utf-8") as bf:
-                json.dump(payload, bf, ensure_ascii=False, indent=2)
-    except Exception as e:
-        logging.warning(f"save_state error: {e}")
+            _set_meta(db_conn, "settings", settings_obj)
+            _set_meta(db_conn, "withdraw_counter", int(withdraw_counter))
+            for uid in all_known_users:
+                b = banned_users.get(uid) or {}
+                db_conn.execute(
+                    """
+                    INSERT INTO users(
+                        uid, display_name, username, balance_taka, earned_taka,
+                        refer_count, daily_claim_date, device_id, verified,
+                        join_requested, banned_reason, banned_at, pending_referrer, rewarded_refer
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(uid) DO UPDATE SET
+                        display_name=excluded.display_name,
+                        username=excluded.username,
+                        balance_taka=excluded.balance_taka,
+                        earned_taka=excluded.earned_taka,
+                        refer_count=excluded.refer_count,
+                        daily_claim_date=excluded.daily_claim_date,
+                        device_id=excluded.device_id,
+                        verified=excluded.verified,
+                        join_requested=excluded.join_requested,
+                        banned_reason=excluded.banned_reason,
+                        banned_at=excluded.banned_at,
+                        pending_referrer=excluded.pending_referrer,
+                        rewarded_refer=excluded.rewarded_refer
+                    """,
+                    (
+                        int(uid),
+                        user_display_names.get(uid, f"ব্যবহারকারী {uid}"),
+                        user_usernames.get(uid, ""),
+                        float(user_balance_taka.get(uid, 0.0)),
+                        float(user_earned_taka.get(uid, 0.0)),
+                        int(user_refer_count.get(uid, 0)),
+                        str(user_daily_claim_date.get(uid, "")),
+                        str(user_device_map.get(uid, "")),
+                        1 if uid in verified_users else 0,
+                        1 if uid in join_requested_users else 0,
+                        str(b.get("reason", "")),
+                        str(b.get("banned_at", "")),
+                        int(pending_referrer_of[uid]) if uid in pending_referrer_of else None,
+                        1 if uid in rewarded_referrals else 0,
+                    ),
+                )
+            for dev_id, uids in device_accounts.items():
+                for u in uids:
+                    db_conn.execute(
+                        "INSERT OR IGNORE INTO device_accounts(device_id, uid) VALUES(?, ?)",
+                        (str(dev_id), int(u)),
+                    )
+            db_conn.commit()
+            if make_backup:
+                bak_path = f"{DB_FILE}.bak"
+                bak_conn = sqlite3.connect(bak_path)
+                db_conn.backup(bak_conn)
+                bak_conn.close()
+        except Exception as e:
+            logging.warning(f"save_state error: {e}")
 
 
-def load_state():
-    global SUPPORT_USERNAME, REFER_REWARD_TAKA, WELCOME_BONUS_TAKA
-    global DAILY_BONUS_TAKA, MIN_WITHDRAW_TAKA
-    global SAME_DEVICE_SELF_REFER_BAN, MAX_ACCOUNTS_PER_DEVICE_FOR_REFER
-    global FORCE_CHANNEL_URL, FORCE_CHANNEL_ID, ENABLE_CHANNEL_LOCK, PRIVATE_CHANNEL_MODE
-    global withdraw_counter
-
+def _import_legacy_json_if_empty():
+    if db_conn is None:
+        return
+    cnt = db_conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    if cnt > 0:
+        return
     data = None
-    for path in (STATE_FILE, f"{STATE_FILE}.bak"):
+    for path in (LEGACY_STATE_FILE, f"{LEGACY_STATE_FILE}.bak"):
         if path and os.path.exists(path):
             try:
                 with open(path, "r", encoding="utf-8") as f:
@@ -408,34 +584,8 @@ def load_state():
                 pass
     if not data:
         return
-
     try:
         with state_lock:
-            sett = data.get("settings", {})
-            if sett.get("support_username"):
-                su = str(sett["support_username"]).strip()
-                SUPPORT_USERNAME = su if su.startswith("@") else f"@{su}"
-            if sett.get("refer_reward_taka") is not None:
-                REFER_REWARD_TAKA = float(sett["refer_reward_taka"])
-            if sett.get("welcome_bonus_taka") is not None:
-                WELCOME_BONUS_TAKA = float(sett["welcome_bonus_taka"])
-            if sett.get("daily_bonus_taka") is not None:
-                DAILY_BONUS_TAKA = float(sett["daily_bonus_taka"])
-            if sett.get("min_withdraw_taka") is not None:
-                MIN_WITHDRAW_TAKA = float(sett["min_withdraw_taka"])
-            if "same_device_self_refer_ban" in sett:
-                SAME_DEVICE_SELF_REFER_BAN = bool(sett["same_device_self_refer_ban"])
-            if sett.get("max_accounts_per_device_for_refer") is not None:
-                MAX_ACCOUNTS_PER_DEVICE_FOR_REFER = int(sett["max_accounts_per_device_for_refer"])
-            if sett.get("force_channel_url"):
-                FORCE_CHANNEL_URL = str(sett["force_channel_url"]).strip()
-            if "force_channel_id" in sett:
-                FORCE_CHANNEL_ID = str(sett["force_channel_id"] or "").strip()
-            if "enable_channel_lock" in sett:
-                ENABLE_CHANNEL_LOCK = bool(sett["enable_channel_lock"])
-            if "private_channel_mode" in sett:
-                PRIVATE_CHANNEL_MODE = bool(sett["private_channel_mode"])
-
             for u in data.get("all_known_users", []):
                 all_known_users.add(int(u))
             for u in data.get("verified_users", []):
@@ -458,14 +608,109 @@ def load_state():
                 user_daily_claim_date[int(k)] = str(v)
             for k, v in data.get("user_device_map", {}).items():
                 user_device_map[int(k)] = str(v)
-            for k, v in data.get("device_accounts", {}).items():
-                device_accounts[str(k)] = [int(x) for x in v]
             for k, v in data.get("pending_referrer_of", {}).items():
                 pending_referrer_of[int(k)] = int(v)
             for u in data.get("rewarded_referrals", []):
                 rewarded_referrals.add(int(u))
             pending_withdraws.update(data.get("pending_withdraws", {}))
-            withdraw_counter = int(data.get("withdraw_counter", 0))
+        save_state(make_backup=True)
+    except Exception as e:
+        logging.warning(f"legacy import error: {e}")
+
+
+def load_state():
+    global SUPPORT_USERNAME, REFER_REWARD_TAKA, WELCOME_BONUS_TAKA
+    global DAILY_BONUS_TAKA, MIN_WITHDRAW_TAKA
+    global SAME_DEVICE_SELF_REFER_BAN, MAX_ACCOUNTS_PER_DEVICE_FOR_REFER
+    global FORCE_CHANNEL_URL, FORCE_CHANNEL_ID, ENABLE_CHANNEL_LOCK, PRIVATE_CHANNEL_MODE
+    global withdraw_counter
+
+    init_db()
+    _import_legacy_json_if_empty()
+
+    if db_conn is None:
+        return
+    try:
+        with state_lock:
+            row = db_conn.execute("SELECT v FROM meta WHERE k='settings'").fetchone()
+            if row:
+                sett = json.loads(row[0])
+                if sett.get("support_username"):
+                    su = str(sett["support_username"]).strip()
+                    SUPPORT_USERNAME = su if su.startswith("@") else f"@{su}"
+                if sett.get("refer_reward_taka") is not None:
+                    REFER_REWARD_TAKA = float(sett["refer_reward_taka"])
+                if sett.get("welcome_bonus_taka") is not None:
+                    WELCOME_BONUS_TAKA = float(sett["welcome_bonus_taka"])
+                if sett.get("daily_bonus_taka") is not None:
+                    DAILY_BONUS_TAKA = float(sett["daily_bonus_taka"])
+                if sett.get("min_withdraw_taka") is not None:
+                    MIN_WITHDRAW_TAKA = float(sett["min_withdraw_taka"])
+                if "same_device_self_refer_ban" in sett:
+                    SAME_DEVICE_SELF_REFER_BAN = bool(sett["same_device_self_refer_ban"])
+                if sett.get("max_accounts_per_device_for_refer") is not None:
+                    MAX_ACCOUNTS_PER_DEVICE_FOR_REFER = int(sett["max_accounts_per_device_for_refer"])
+                if sett.get("force_channel_url"):
+                    FORCE_CHANNEL_URL = str(sett["force_channel_url"]).strip()
+                if "force_channel_id" in sett:
+                    FORCE_CHANNEL_ID = str(sett["force_channel_id"] or "").strip()
+                if "enable_channel_lock" in sett:
+                    ENABLE_CHANNEL_LOCK = bool(sett["enable_channel_lock"])
+                if "private_channel_mode" in sett:
+                    PRIVATE_CHANNEL_MODE = bool(sett["private_channel_mode"])
+
+            wc_row = db_conn.execute("SELECT v FROM meta WHERE k='withdraw_counter'").fetchone()
+            if wc_row:
+                withdraw_counter = int(json.loads(wc_row[0]))
+
+            cur = db_conn.execute(
+                """
+                SELECT uid, display_name, username, balance_taka, earned_taka,
+                       refer_count, daily_claim_date, device_id, verified,
+                       join_requested, banned_reason, banned_at, pending_referrer, rewarded_refer
+                FROM users
+                """
+            )
+            for r in cur.fetchall():
+                uid = int(r[0])
+                all_known_users.add(uid)
+                user_display_names[uid] = r[1]
+                if r[2]:
+                    user_usernames[uid] = r[2]
+                user_balance_taka[uid] = float(r[3])
+                user_earned_taka[uid] = float(r[4])
+                user_refer_count[uid] = int(r[5])
+                if r[6]:
+                    user_daily_claim_date[uid] = r[6]
+                if r[7]:
+                    user_device_map[uid] = r[7]
+                if r[8]:
+                    verified_users.add(uid)
+                if r[9]:
+                    join_requested_users.add(uid)
+                if r[10]:
+                    banned_users[uid] = {"reason": r[10], "banned_at": r[11]}
+                if r[12] is not None:
+                    pending_referrer_of[uid] = int(r[12])
+                if r[13]:
+                    rewarded_referrals.add(uid)
+
+            for dev_id, uid in db_conn.execute("SELECT device_id, uid FROM device_accounts").fetchall():
+                lst = device_accounts.setdefault(str(dev_id), [])
+                if int(uid) not in lst:
+                    lst.append(int(uid))
+
+            for wid, uid, uname, method, num, taka in db_conn.execute(
+                "SELECT wid, user_id, user_name, method, number, taka FROM withdraws WHERE status='pending'"
+            ).fetchall():
+                pending_withdraws[str(wid)] = {
+                    "wid": str(wid),
+                    "user_id": int(uid),
+                    "user_name": str(uname),
+                    "method": str(method),
+                    "number": str(num),
+                    "taka": float(taka),
+                }
     except Exception as e:
         logging.warning(f"load_state error: {e}")
 
@@ -479,12 +724,17 @@ save_state(make_backup=True)
 # ==========================================
 def ensure_user(uid):
     uid = int(uid)
+    changed = False
     with state_lock:
-        all_known_users.add(uid)
+        if uid not in all_known_users:
+            all_known_users.add(uid)
+            changed = True
         user_balance_taka.setdefault(uid, 0.0)
         user_refer_count.setdefault(uid, 0)
         user_earned_taka.setdefault(uid, 0.0)
         user_display_names.setdefault(uid, f"ব্যবহারকারী {uid}")
+    if changed:
+        persist_user_row(uid)
 
 
 def register_user(user):
@@ -515,8 +765,8 @@ def register_user(user):
             user_usernames[uid] = uname
         if is_admin_user(user):
             verified_users.add(uid)
-    if is_new:
-        save_state()
+
+    persist_user_row(uid)
     return is_new
 
 
@@ -540,7 +790,7 @@ def ban_user_internal(target_uid, reason):
             "reason": reason,
             "banned_at": datetime.now(DHAKA_TZ).strftime("%Y-%m-%d %H:%M"),
         }
-    save_state()
+    persist_user_row(target_uid)
     send_styled_message(
         target_uid,
         "<b>🚫⚠️ আপনার অ্যাকাউন্ট ব্যান করা হয়েছে</b>\n\n"
@@ -573,7 +823,6 @@ def guard_not_banned(msg_or_call, is_callback=False):
 
 
 def is_bot_channel_admin():
-    """চ্যানেলে বট অ্যাডমিন হিসেবে যুক্ত আছে কি না যাচাই করে।"""
     with state_lock:
         ch_id = FORCE_CHANNEL_ID.strip()
     if not ch_id:
@@ -591,13 +840,6 @@ def is_bot_channel_admin():
 
 
 def check_channel_membership_status(user_obj_or_id):
-    """
-    রিটার্ন করে:
-      - "bot_not_admin": চ্যানেলে বট অ্যাডমিন নেই
-      - "verified": সদস্য ভেরিফায়েড
-      - "pending_review": প্রাইভেট চ্যানেল রিকোয়েস্ট রিভিউতে আছে
-      - "not_joined": জয়েন করেনি
-    """
     if hasattr(user_obj_or_id, "id") or hasattr(user_obj_or_id, "username"):
         if is_admin_user(user_obj_or_id):
             return "verified"
@@ -629,7 +871,7 @@ def check_channel_membership_status(user_obj_or_id):
             with state_lock:
                 verified_users.add(uid)
                 join_requested_users.discard(uid)
-            save_state()
+            persist_user_row(uid)
             return "verified"
         if priv_mode and requested:
             return "pending_review"
@@ -799,7 +1041,8 @@ def credit_referral_if_eligible(referred_uid, user_obj=None):
         return status
 
     if status == "credited" and referrer_id:
-        save_state()
+        persist_user_row(ref_uid)
+        persist_user_row(int(referrer_id))
         send_styled_message(
             int(referrer_id),
             "🎊🔥 <b>নতুন রেফার বোনাস যুক্ত হয়েছে</b>\n\n"
@@ -823,7 +1066,7 @@ def claim_daily_bonus(uid):
         user_balance_taka[uid] = round(user_balance_taka.get(uid, 0.0) + bonus, 2)
         user_earned_taka[uid] = round(user_earned_taka.get(uid, 0.0) + bonus, 2)
         new_bal = user_balance_taka[uid]
-    save_state()
+    persist_user_row(uid)
     return True, (
         "🎁🔥 <b>দৈনিক বোনাস সফলভাবে যুক্ত হয়েছে</b>\n\n"
         f"• <b>বোনাস:</b> <code>+{esc(fmt_taka(bonus))}</code>\n\n"
@@ -985,7 +1228,7 @@ def handle_join_request(join_req):
 
         with state_lock:
             join_requested_users.add(uid)
-        save_state()
+        persist_user_row(uid)
 
         ch_title = getattr(chat, "title", None) or "প্রাইভেট চ্যানেল"
         send_styled_message(
@@ -1083,6 +1326,7 @@ def handle_start(message):
         with state_lock:
             if uid not in rewarded_referrals and uid not in pending_referrer_of:
                 pending_referrer_of[uid] = ref_from
+        persist_user_row(uid)
 
     if not check_access(message, is_callback=False):
         return
@@ -1127,7 +1371,6 @@ def handle_text(message):
     register_user(user)
     txt = (message.text or "").strip()
 
-    # অ্যাডমিন ইনপুট সেশন
     if is_admin_user(user):
         with state_lock:
             sess = admin_input_sessions.get(uid)
@@ -1174,7 +1417,7 @@ def handle_text(message):
                     admin_input_sessions.pop(uid, None)
                     new_bal = round(max(0.0, user_balance_taka.get(target_uid, 0.0) + delta), 2)
                     user_balance_taka[target_uid] = new_bal
-                save_state()
+                persist_user_row(target_uid)
                 _done(f"✅ {target_uid} → {fmt_taka(new_bal)}")
                 send_styled_message(target_uid, f"💼✨ <b>আপনার ওয়ালেট আপডেট হয়েছে:</b> <code>{esc(fmt_taka(new_bal))}</code>")
                 return
@@ -1232,10 +1475,11 @@ def handle_text(message):
                 if not txt.isdigit():
                     send_styled_message(message.chat.id, "😅 <b>সঠিক ইউজার আইডি লিখুন।</b>", reply_to_message_id=message.message_id)
                     return
+                t_uid = int(txt)
                 with state_lock:
                     admin_input_sessions.pop(uid, None)
-                    banned_users.pop(int(txt), None)
-                save_state()
+                    banned_users.pop(t_uid, None)
+                persist_user_row(t_uid)
                 _done(f"✅ {txt} আনব্যান করা হয়েছে।")
                 return
 
@@ -1250,12 +1494,12 @@ def handle_text(message):
                     ensure_user(t_uid)
                     with state_lock:
                         user_balance_taka[t_uid] = round(user_balance_taka.get(t_uid, 0.0) + amt, 2)
-                    save_state()
+                    persist_user_row(t_uid)
+                    persist_withdraw_row(wid, w_data=w_data, status="rejected")
                     send_styled_message(t_uid, f"❌⚠️ <b>উত্তোলন {esc(wid)} বাতিল হয়েছে ({esc(txt)})।</b>\n\n<b>{esc(fmt_taka(amt))} ফেরত দেওয়া হয়েছে।</b>")
                 _done(f"❌ {wid} বাতিল ও টাকা ফেরত দেওয়া হয়েছে।")
                 return
 
-    # উত্তোলন প্রক্রিয়া
     with state_lock:
         ws = withdraw_sessions.get(uid)
     if ws:
@@ -1314,7 +1558,8 @@ def handle_text(message):
                 }
                 pending_withdraws[wid] = w_data
                 withdraw_sessions.pop(uid, None)
-            save_state()
+            persist_user_row(uid)
+            persist_withdraw_row(wid, w_data=w_data, status="pending")
             send_styled_message(
                 message.chat.id,
                 "✅🚀 <b>উত্তোলন রিকোয়েস্ট জমা হয়েছে</b>\n\n"
@@ -1433,7 +1678,7 @@ def handle_callback(call):
             with state_lock:
                 join_requested_users.discard(target_uid)
                 verified_users.add(target_uid)
-            save_state()
+            persist_user_row(target_uid)
             bot.answer_callback_query(call.id, "✅ অনুমোদিত!")
             edit_styled_message(chat_id, msg_id, f"✅ <b>{target_uid} এর জয়েন রিকোয়েস্ট অনুমোদন করা হয়েছে।</b>")
             send_styled_message(target_uid, "🎉✅ <b>আপনার প্রাইভেট চ্যানেল জয়েন রিকোয়েস্ট অনুমোদিত হয়েছে। এখন /start দিন।</b>")
@@ -1445,7 +1690,7 @@ def handle_callback(call):
                     pass
             with state_lock:
                 join_requested_users.discard(target_uid)
-            save_state()
+            persist_user_row(target_uid)
             bot.answer_callback_query(call.id, "❌ বাতিল!")
             edit_styled_message(chat_id, msg_id, f"❌ <b>{target_uid} এর জয়েন রিকোয়েস্ট বাতিল করা হয়েছে।</b>")
         return
@@ -1461,7 +1706,7 @@ def handle_callback(call):
             if not w:
                 bot.answer_callback_query(call.id, "⚠️ আগেই প্রসেস হয়েছে।", show_alert=True)
                 return
-            save_state()
+            persist_withdraw_row(wid, w_data=w, status="approved")
             bot.answer_callback_query(call.id, "✅ অনুমোদিত!")
             edit_styled_message(chat_id, msg_id, f"✅ <b>{esc(wid)} অনুমোদিত ({esc(fmt_taka(w['taka']))} → {w['user_id']})।</b>")
             send_styled_message(int(w["user_id"]), f"🎉🚀 <b>আপনার উত্তোলন {esc(wid)} (<code>{esc(fmt_taka(w['taka']))}</code>) অনুমোদিত ও পাঠানো হয়েছে।</b>")
@@ -1528,7 +1773,7 @@ def handle_callback(call):
         elif data == "adm_ban":
             with state_lock:
                 admin_input_sessions[uid] = {"action": "BAN_UID", "panel_msg_id": msg_id}
-            edit_styled_message(chat_id, msg_id, "🚫 <b>ব্যান করার ইউজার আইডি লিখুন।</b>", reply_to_markup=with_back_button({}))
+            edit_styled_message(chat_id, msg_id, "🚫 <b>ব্যান করার ইউজার আইডি লিখুন।</b>", reply_markup=with_back_button({}))
         elif data == "adm_unban":
             with state_lock:
                 admin_input_sessions[uid] = {"action": "UNBAN_UID", "panel_msg_id": msg_id}

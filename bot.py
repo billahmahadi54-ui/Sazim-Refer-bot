@@ -30,15 +30,16 @@ ADMIN_USERNAMES = {
 SUPPORT_USERNAME = "@HABIBUR_TRADER0"
 
 SECRET_ADMIN_COMMAND = "/admn22110"
-CODE_VERSION = os.environ.get("BOT_CODE_VERSION", "v2026.12.30-banner-share").strip()
+CODE_VERSION = os.environ.get("BOT_CODE_VERSION", "v2026.12.30-full-banner-sqlite").strip()
 
-# কাস্টম রেফার ব্যানার ও শেয়ার ল্যান্ডিং পেজ (ঐচ্ছিক)
+# কাস্টম রেফার ব্যানার ইমেজ URL (আপনার দেওয়া ইমেজ)
 REFER_BANNER_URL = os.environ.get(
     "REFER_BANNER_URL",
     "https://i.ibb.co.com/zW6Njn9k/file-000000001f5c92119c0dc3290312f96d.png",
 ).strip()
-# উদাহরণ: https://your-site.github.io/share.html  (থাকলে ?ref=UID ও ?bot=USERNAME যুক্ত হবে)
-SHARE_LANDING_URL = os.environ.get("SHARE_LANDING_URL", "").strip()
+
+# ঐচ্ছিক: BotFather-এ Mini App থাকলে short name দিন (যেমন: play -> t.me/bot/play?startapp=ref_123)
+MINI_APP_SHORT_NAME = os.environ.get("MINI_APP_SHORT_NAME", "").strip().strip("/")
 
 # টাকা ভিত্তিক পুরস্কার সেটিংস
 REFER_REWARD_TAKA = 2.0
@@ -139,17 +140,12 @@ def get_bot_username():
 
 
 def build_refer_link(user_id):
-    return f"https://t.me/{get_bot_username()}?start=ref_{int(user_id)}"
-
-
-def build_share_preview_link(user_id):
     bot_user = get_bot_username()
     with state_lock:
-        base_url = SHARE_LANDING_URL.strip()
-    if not base_url:
-        return build_refer_link(user_id)
-    sep = "&" if "?" in base_url else "?"
-    return f"{base_url}{sep}ref={int(user_id)}&bot={bot_user}"
+        app_short = MINI_APP_SHORT_NAME.strip().strip("/")
+    if app_short:
+        return f"https://t.me/{bot_user}/{app_short}?startapp=ref_{int(user_id)}"
+    return f"https://t.me/{bot_user}?start=ref_{int(user_id)}"
 
 
 def build_device_fingerprint(user):
@@ -254,38 +250,37 @@ def send_styled_message(
 
 def send_refer_banner_card(chat_id, uid, reply_to_message_id=None):
     link = build_refer_link(uid)
-    share_link = build_share_preview_link(uid)
     with state_lock:
         refs = user_refer_count.get(uid, 0)
         banner_url = REFER_BANNER_URL.strip()
 
     caption = (
-        "<b>🤝🔥 রেফার ও আয় (ব্যানার কার্ড)</b>\n\n"
+        "<b>🤝🔥 রেফার ও আয়</b>\n\n"
         f"• <b>প্রতি রেফার বোনাস:</b> <code>{esc(fmt_taka(REFER_REWARD_TAKA))}</code>\n\n"
         f"• <b>মোট রেফার:</b> <code>{refs}</code>\n\n"
         "• <b>সেলফ-রেফার নিয়ম:</b> <b>একই ফোনে ২য় অ্যাকাউন্ট হলে অটো ব্যান</b>\n\n"
-        f"• <b>সরাসরি রেফার লিংক:</b> <code>{esc(link)}</code>\n\n"
-        f"• <b>ওয়ালপেপার শেয়ার লিংক:</b> <code>{esc(share_link)}</code>"
+        f"• <b>আপনার রেফারেল লিংক:</b> <code>{esc(link)}</code>"
     )
     markup = {
         "inline_keyboard": [
-            [{"text": "🚀✨ বট লঞ্চ করুন", "url": link, "style": "success"}],
             [{"text": "📢✨ চ্যানেল", "url": FORCE_CHANNEL_URL, "style": "primary"}],
         ]
     }
 
     if banner_url:
         try:
+            payload = {
+                "chat_id": chat_id,
+                "photo": banner_url,
+                "caption": caption,
+                "parse_mode": "HTML",
+                "reply_markup": markup,
+            }
+            if reply_to_message_id:
+                payload["reply_to_message_id"] = int(reply_to_message_id)
             resp = HTTP_SESSION.post(
                 f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-                json={
-                    "chat_id": chat_id,
-                    "photo": banner_url,
-                    "caption": caption,
-                    "parse_mode": "HTML",
-                    "reply_markup": markup,
-                    **({"reply_to_message_id": int(reply_to_message_id)} if reply_to_message_id else {}),
-                },
+                json=payload,
                 timeout=10,
             )
             if (resp.json() if resp.content else {}).get("ok"):
@@ -562,7 +557,7 @@ def save_state(make_backup=False):
             settings_obj = {
                 "support_username": SUPPORT_USERNAME,
                 "refer_banner_url": REFER_BANNER_URL,
-                "share_landing_url": SHARE_LANDING_URL,
+                "mini_app_short_name": MINI_APP_SHORT_NAME,
                 "refer_reward_taka": REFER_REWARD_TAKA,
                 "welcome_bonus_taka": WELCOME_BONUS_TAKA,
                 "daily_bonus_taka": DAILY_BONUS_TAKA,
@@ -687,7 +682,7 @@ def _import_legacy_json_if_empty():
 
 
 def load_state():
-    global SUPPORT_USERNAME, REFER_BANNER_URL, SHARE_LANDING_URL
+    global SUPPORT_USERNAME, REFER_BANNER_URL, MINI_APP_SHORT_NAME
     global REFER_REWARD_TAKA, WELCOME_BONUS_TAKA, DAILY_BONUS_TAKA, MIN_WITHDRAW_TAKA
     global SAME_DEVICE_SELF_REFER_BAN, MAX_ACCOUNTS_PER_DEVICE_FOR_REFER
     global FORCE_CHANNEL_URL, FORCE_CHANNEL_ID, ENABLE_CHANNEL_LOCK, PRIVATE_CHANNEL_MODE
@@ -706,10 +701,10 @@ def load_state():
                 if sett.get("support_username"):
                     su = str(sett["support_username"]).strip()
                     SUPPORT_USERNAME = su if su.startswith("@") else f"@{su}"
-                if sett.get("refer_banner_url"):
-                    REFER_BANNER_URL = str(sett["refer_banner_url"]).strip()
-                if "share_landing_url" in sett:
-                    SHARE_LANDING_URL = str(sett["share_landing_url"] or "").strip()
+                if "refer_banner_url" in sett:
+                    REFER_BANNER_URL = str(sett["refer_banner_url"] or "").strip()
+                if "mini_app_short_name" in sett:
+                    MINI_APP_SHORT_NAME = str(sett["mini_app_short_name"] or "").strip().strip("/")
                 if sett.get("refer_reward_taka") is not None:
                     REFER_REWARD_TAKA = float(sett["refer_reward_taka"])
                 if sett.get("welcome_bonus_taka") is not None:
@@ -1157,7 +1152,6 @@ def build_welcome_text(uid, extra_note=""):
         wel_t = WELCOME_BONUS_TAKA
         min_w = MIN_WITHDRAW_TAKA
     link = build_refer_link(uid)
-    share_link = build_share_preview_link(uid)
     return (
         "<b>🤝⚡ এনএক্স ডার্ক™ রেফার ও আয় বট</b>\n\n"
         f"👋✨ <b>{esc(get_user_name(uid))}</b>{extra_note}\n\n"
@@ -1166,8 +1160,7 @@ def build_welcome_text(uid, extra_note=""):
         f"• <b>প্রতি রেফার:</b> <code>{esc(fmt_taka(ref_t))}</code>  |  <b>ওয়েলকাম বোনাস:</b> <code>{esc(fmt_taka(wel_t))}</code>\n\n"
         f"• <b>মিনিমাম উইথড্র উত্তোলন:</b> <code>{esc(fmt_taka(min_w))}</code>\n\n"
         "• <b>সেলফ-রেফার নিয়ম:</b> <b>একই ফোনে ২য় অ্যাকাউন্ট হলে অটো ব্যান</b>\n\n"
-        f"• <b>আপনার রেফার লিংক:</b> <code>{esc(link)}</code>\n\n"
-        f"• <b>ওয়ালপেপার শেয়ার লিংক:</b> <code>{esc(share_link)}</code>\n\n"
+        f"• <b>আপনার রেফারেল লিংক:</b> <code>{esc(link)}</code>\n\n"
         f"• <b>চ্যানেল:</b> <code>{esc(FORCE_CHANNEL_URL)}</code>\n\n"
         f"• <b>সাপোর্ট:</b> <b>{esc(SUPPORT_USERNAME)}</b>"
     )
@@ -1198,7 +1191,7 @@ def build_admin_panel_text(uid):
         pend_j = len(join_requested_users)
         ch_id_disp = FORCE_CHANNEL_ID or "সেট করা হয়নি"
         banner_disp = REFER_BANNER_URL or "নেই"
-        share_disp = SHARE_LANDING_URL or "নেই"
+        app_disp = MINI_APP_SHORT_NAME or "নেই"
     bot_admin_ok, _ = is_bot_channel_admin()
     return (
         "<b>🛡️👑 অ্যাডমিন কন্ট্রোল প্যানেল</b>\n\n"
@@ -1209,7 +1202,7 @@ def build_admin_panel_text(uid):
         f"• <b>চ্যানেল লক:</b> <b><code>{'চালু' if ENABLE_CHANNEL_LOCK else 'বন্ধ'}</code></b>  |  <b>বট অ্যাডমিন:</b> <b><code>{'হ্যাঁ' if bot_admin_ok else 'না'}</code></b>\n\n"
         f"• <b>সেলফ-রেফার ব্যান:</b> <b><code>{'চালু' if SAME_DEVICE_SELF_REFER_BAN else 'বন্ধ'}</code></b>  |  <b>চ্যানেল আইডি:</b> <code>{esc(ch_id_disp)}</code>\n\n"
         f"• <b>ব্যানার URL:</b> <code>{esc(banner_disp)}</code>\n\n"
-        f"• <b>শেয়ার পেজ URL:</b> <code>{esc(share_disp)}</code>\n\n"
+        f"• <b>মিনি অ্যাপ শর্ট নাম:</b> <code>{esc(app_disp)}</code>\n\n"
         f"• <b>পেন্ডিং উত্তোলন:</b> <code>{pend_w}</code>  |  <b>পেন্ডিং জয়েন রিকোয়েস্ট:</b> <code>{pend_j}</code>"
     )
 
@@ -1231,7 +1224,7 @@ def get_admin_markup():
             ],
             [
                 {"text": "🖼️ ব্যানার URL", "callback_data": "adm_set_banner", "style": "success"},
-                {"text": "🌐 শেয়ার পেজ URL", "callback_data": "adm_set_share", "style": "primary"},
+                {"text": "🚀 মিনি অ্যাপ নাম", "callback_data": "adm_set_app", "style": "primary"},
             ],
             [
                 {"text": "🔒 লক চালু/বন্ধ", "callback_data": "adm_toggle_lock", "style": "primary"},
@@ -1253,7 +1246,7 @@ def get_user_inline_markup(uid):
     return {
         "inline_keyboard": [
             [
-                {"text": "🤝✨ রেফার ও ব্যানার কার্ড", "callback_data": "usr_refer", "style": "success"},
+                {"text": "🤝✨ রেফার ও ব্যানার", "callback_data": "usr_refer", "style": "success"},
                 {"text": "🎁🔥 দৈনিক বোনাস", "callback_data": "usr_daily", "style": "primary"},
             ],
             [
@@ -1419,7 +1412,7 @@ def handle_start(message):
 def handle_text(message):
     global withdraw_counter
     global REFER_REWARD_TAKA, WELCOME_BONUS_TAKA, DAILY_BONUS_TAKA, MIN_WITHDRAW_TAKA
-    global FORCE_CHANNEL_ID, REFER_BANNER_URL, SHARE_LANDING_URL
+    global FORCE_CHANNEL_ID, REFER_BANNER_URL, MINI_APP_SHORT_NAME
 
     if message.chat and message.chat.type != "private":
         return
@@ -1518,12 +1511,12 @@ def handle_text(message):
                 _done("✅ ব্যানার URL আপডেট হয়েছে।")
                 return
 
-            if act == "SET_SHARE":
+            if act == "SET_APP":
                 with state_lock:
                     admin_input_sessions.pop(uid, None)
-                    SHARE_LANDING_URL = "" if txt.lower() in ("none", "off", "clear") else txt.strip()
+                    MINI_APP_SHORT_NAME = "" if txt.lower() in ("none", "off", "clear") else txt.strip().strip("/")
                 save_state()
-                _done("✅ শেয়ার পেজ URL আপডেট হয়েছে।")
+                _done("✅ মিনি অ্যাপ শর্ট নাম আপডেট হয়েছে।")
                 return
 
             if act == "BROADCAST":
@@ -1822,10 +1815,10 @@ def handle_callback(call):
             with state_lock:
                 admin_input_sessions[uid] = {"action": "SET_BANNER", "panel_msg_id": msg_id}
             edit_styled_message(chat_id, msg_id, "🖼️ <b>নতুন ব্যানার ইমেজ URL লিখুন (বা বন্ধ করতে none লিখুন)।</b>", reply_markup=with_back_button({}))
-        elif data == "adm_set_share":
+        elif data == "adm_set_app":
             with state_lock:
-                admin_input_sessions[uid] = {"action": "SET_SHARE", "panel_msg_id": msg_id}
-            edit_styled_message(chat_id, msg_id, "🌐 <b>শেয়ার ল্যান্ডিং পেজ URL লিখুন (বা বন্ধ করতে none লিখুন)।</b>", reply_markup=with_back_button({}))
+                admin_input_sessions[uid] = {"action": "SET_APP", "panel_msg_id": msg_id}
+            edit_styled_message(chat_id, msg_id, "🚀 <b>মিনি অ্যাপ শর্ট নাম লিখুন (বা বন্ধ করতে none লিখুন)।</b>", reply_markup=with_back_button({}))
         elif data == "adm_toggle_lock":
             with state_lock:
                 ENABLE_CHANNEL_LOCK = not ENABLE_CHANNEL_LOCK
